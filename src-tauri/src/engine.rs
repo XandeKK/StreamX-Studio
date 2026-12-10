@@ -75,6 +75,8 @@ struct StudioInner {
     timeshift_dir: PathBuf,
     has_ffmpeg: bool,
     has_ffprobe: bool,
+    gstreamer_ready: bool,
+    gstreamer_missing: Option<String>,
     active_recordings: Mutex<HashMap<i64, ActiveRecording>>,
     stream_recording_map: Mutex<HashMap<i64, i64>>,
     active_previews: Mutex<HashMap<i64, ActivePreview>>,
@@ -159,6 +161,55 @@ fn detect_binary(program: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
+fn detect_gstreamer_support() -> (bool, Option<String>) {
+    if let Ok(status) = std::process::Command::new("gst-inspect-1.0")
+        .arg("autoaudiosink")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        if status.success() {
+            return (true, None);
+        }
+        return (
+            false,
+            Some("GStreamer element autoaudiosink (gst-plugins-good) not found".to_string()),
+        );
+    }
+
+    let mut search_dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/gstreamer-1.0"),
+        PathBuf::from("/usr/lib64/gstreamer-1.0"),
+        PathBuf::from("/usr/local/lib/gstreamer-1.0"),
+    ];
+    for var in ["GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0"] {
+        if let Ok(val) = std::env::var(var) {
+            for entry in std::env::split_paths(&val) {
+                search_dirs.push(entry);
+            }
+        }
+    }
+
+    for dir in search_dirs {
+        if dir.join("libgstautodetect.so").exists() {
+            return (true, None);
+        }
+    }
+
+    (
+        false,
+        Some("GStreamer element autoaudiosink (gst-plugins-good) not found".to_string()),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_gstreamer_support() -> (bool, Option<String>) {
+    (true, None)
+}
+
 fn total_network_bytes(networks: &Networks) -> u64 {
     networks
         .iter()
@@ -187,6 +238,7 @@ impl StudioEngine {
     ) -> Self {
         let has_ffmpeg = detect_binary("ffmpeg");
         let has_ffprobe = detect_binary("ffprobe");
+        let (gstreamer_ready, gstreamer_missing) = detect_gstreamer_support();
 
         let mut system = System::new_all();
         system.refresh_cpu_usage();
@@ -196,6 +248,12 @@ impl StudioEngine {
         let prev_net_bytes = total_network_bytes(&networks);
 
         db.add_log("info", "StreamX Studio Rust engine initialized");
+        if let Some(ref missing) = gstreamer_missing {
+            db.add_log(
+                "warning",
+                &format!("{missing}. Embedded WebView video playback paused until installed; external player available."),
+            );
+        }
 
         let engine = Self {
             inner: Arc::new(StudioInner {
@@ -208,6 +266,8 @@ impl StudioEngine {
                 timeshift_dir,
                 has_ffmpeg,
                 has_ffprobe,
+                gstreamer_ready,
+                gstreamer_missing,
                 active_recordings: Mutex::new(HashMap::new()),
                 stream_recording_map: Mutex::new(HashMap::new()),
                 active_previews: Mutex::new(HashMap::new()),
@@ -323,6 +383,8 @@ impl StudioEngine {
             },
             ffmpeg: self.inner.has_ffmpeg,
             ffprobe: self.inner.has_ffprobe,
+            gstreamer_ready: self.inner.gstreamer_ready,
+            gstreamer_missing: self.inner.gstreamer_missing.clone(),
         }
     }
 
@@ -344,9 +406,62 @@ impl StudioEngine {
             } else {
                 None
             },
+            gstreamer_ready: self.inner.gstreamer_ready,
+            gstreamer_missing: self.inner.gstreamer_missing.clone(),
             database: self.inner.db.path_string(),
             recording_dir: settings.recording_dir,
         })
+    }
+
+    pub fn open_in_external_player(&self, target: &str, title: Option<&str>) -> Result<String, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("No media URL or file path provided.".to_string());
+        }
+        let window_title = title.unwrap_or("StreamX Studio");
+
+        let candidates: Vec<(&str, Vec<String>)> = vec![
+            (
+                "mpv",
+                vec![
+                    format!("--force-media-title={window_title}"),
+                    trimmed.to_string(),
+                ],
+            ),
+            (
+                "vlc",
+                vec![
+                    format!("--meta-title={window_title}"),
+                    trimmed.to_string(),
+                ],
+            ),
+            (
+                "ffplay",
+                vec![
+                    "-window_title".to_string(),
+                    window_title.to_string(),
+                    "-autoexit".to_string(),
+                    trimmed.to_string(),
+                ],
+            ),
+        ];
+
+        for (bin, args) in candidates {
+            let spawn_res = std::process::Command::new(bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if spawn_res.is_ok() {
+                self.inner
+                    .db
+                    .add_log("info", &format!("Opened external player ({bin}) for {window_title}"));
+                return Ok(bin.to_string());
+            }
+        }
+
+        Err("No external video player found. Install mpv, vlc, or ffplay (part of ffmpeg).".to_string())
     }
 
     pub fn get_system_info(&self) -> SystemInfo {

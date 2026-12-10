@@ -161,6 +161,15 @@ fn open_external_browser(app: AppHandle, url: String) -> Result<OkResponse, Stri
     Ok(OkResponse { ok: true, state: None })
 }
 
+#[tauri::command]
+fn open_in_external_player(
+    engine: State<'_, StudioEngine>,
+    url: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    engine.open_in_external_player(&url, title.as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -237,6 +246,7 @@ pub fn run() {
             list_logs,
             open_path,
             open_external_browser,
+            open_in_external_player,
         ])
         .build(tauri::generate_context!())
         .expect("error while building StreamX Studio");

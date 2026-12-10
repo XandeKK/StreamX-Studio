@@ -1,26 +1,42 @@
 import { useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
-import { Maximize2, RefreshCw, Volume2, VolumeX, WifiOff } from 'lucide-react'
-import { mediaUrl } from './api'
+import {
+  AlertTriangle,
+  ExternalLink,
+  Maximize2,
+  RefreshCw,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react'
+import { isTauriRuntime, mediaUrl, openInExternalPlayer } from './api'
 
 type Props = {
   src: string
   active: boolean
+  title?: string
   muted?: boolean
   statusText?: string
   errorText?: string | null
   compact?: boolean
+  gstreamerReady?: boolean
+  gstreamerMissing?: string | null
   onRetry?: () => void
+  onNotice?: (kind: 'info' | 'success' | 'error', msg: string) => void
 }
 
 export function VideoPreview({
   src,
   active,
+  title,
   muted: defaultMuted = true,
   statusText,
   errorText,
   compact = false,
+  gstreamerReady = true,
+  gstreamerMissing,
   onRetry,
+  onNotice,
 }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -29,8 +45,10 @@ export function VideoPreview({
   const [loading, setLoading] = useState(false)
   const [playerError, setPlayerError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
+  const [forceEmbedded, setForceEmbedded] = useState(false)
 
   const resolvedSrc = mediaUrl(src)
+  const blockedByGstreamer = !gstreamerReady && !forceEmbedded
 
   useEffect(() => {
     const video = videoRef.current
@@ -41,7 +59,7 @@ export function VideoPreview({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !active || !resolvedSrc) {
+    if (!video || !active || !resolvedSrc || blockedByGstreamer) {
       setLoading(false)
       return
     }
@@ -105,7 +123,7 @@ export function VideoPreview({
       video.removeAttribute('src')
       video.load()
     }
-  }, [active, resolvedSrc, reloadNonce])
+  }, [active, resolvedSrc, reloadNonce, blockedByGstreamer])
 
   const toggleFullscreen = () => {
     const el = containerRef.current
@@ -117,6 +135,19 @@ export function VideoPreview({
     }
   }
 
+  const handleOpenExternal = async () => {
+    if (!resolvedSrc) return
+    try {
+      const player = await openInExternalPlayer(resolvedSrc, title || 'StreamX Live Preview')
+      onNotice?.('success', `Opened live feed in ${player}`)
+    } catch (err) {
+      onNotice?.(
+        'error',
+        err instanceof Error ? err.message : 'Could not launch external player.'
+      )
+    }
+  }
+
   const displayError = errorText || playerError
 
   return (
@@ -124,15 +155,54 @@ export function VideoPreview({
       ref={containerRef}
       className="group relative aspect-video w-full overflow-hidden rounded-md border border-[#222c3a] bg-[#06080c]"
     >
-      <video
-        ref={videoRef}
-        playsInline
-        autoPlay
-        muted={muted}
-        className="h-full w-full object-contain bg-black"
-      />
+      {!blockedByGstreamer && (
+        <video
+          ref={videoRef}
+          playsInline
+          autoPlay
+          muted={muted}
+          className="h-full w-full object-contain bg-black"
+        />
+      )}
 
-      {active && loading && !displayError && (
+      {active && blockedByGstreamer && !displayError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#080c12] px-5 text-center">
+          <AlertTriangle className="h-5 w-5 text-[#f59e0b]" />
+          <div className="space-y-1">
+            <div className="font-display text-xs font-semibold text-white">
+              Embedded WebView video blocked — GStreamer audio plugin missing
+            </div>
+            <p className="mx-auto max-w-md text-[11px] leading-relaxed text-[#9aa8bc]">
+              {gstreamerMissing || 'GStreamer element autoaudiosink not found.'} Playing video
+              directly inside Linux WebKitGTK without it causes a freeze. Install{' '}
+              <span className="font-mono text-[#e6edf5]">gst-plugins-good</span> (or{' '}
+              <span className="font-mono text-[#e6edf5]">gstreamer1.0-plugins-good</span>) and
+              restart, or launch an external player now.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {isTauriRuntime() && resolvedSrc && (
+              <button
+                type="button"
+                onClick={() => void handleOpenExternal()}
+                className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-3 py-1.5 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open in External Player
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setForceEmbedded(true)}
+              className="rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+            >
+              Try Embedded Anyway
+            </button>
+          </div>
+        </div>
+      )}
+
+      {active && loading && !displayError && !blockedByGstreamer && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080c]/75">
           <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#222c3a] border-t-[#00d4b8]" />
           <span className="text-xs text-[#9aa8bc]">{statusText || 'Connecting live feed…'}</span>
@@ -165,7 +235,7 @@ export function VideoPreview({
         </div>
       )}
 
-      {active && !displayError && (
+      {active && !displayError && !blockedByGstreamer && (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3 pb-2.5 pt-8 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
           <div className="pointer-events-auto flex items-center gap-2">
             <button
@@ -195,6 +265,16 @@ export function VideoPreview({
           </div>
 
           <div className="pointer-events-auto flex items-center gap-1.5">
+            {isTauriRuntime() && resolvedSrc && (
+              <button
+                type="button"
+                onClick={() => void handleOpenExternal()}
+                title="Open in External Player (mpv / VLC / ffplay)"
+                className="flex h-7 w-7 items-center justify-center rounded bg-black/55 text-[#e6edf5] hover:bg-black/80 hover:text-[#00d4b8]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setReloadNonce((n) => n + 1)}

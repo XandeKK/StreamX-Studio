@@ -254,6 +254,8 @@ pub struct HealthInfo {
     pub streamlink: ResolverStatus,
     pub ffmpeg: bool,
     pub ffprobe: bool,
+    pub gstreamer_ready: bool,
+    pub gstreamer_missing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +264,8 @@ pub struct DiagnosticsInfo {
     pub streamlink: ResolverStatus,
     pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
+    pub gstreamer_ready: bool,
+    pub gstreamer_missing: Option<String>,
     pub database: String,
     pub recording_dir: String,
 }

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
 import {
+  AlertTriangle,
+  ExternalLink,
   Maximize2,
   Pause,
   Play,
@@ -10,12 +12,16 @@ import {
   VolumeX,
   WifiOff,
 } from 'lucide-react'
-import { mediaUrl } from './api'
+import { isTauriRuntime, mediaUrl, openInExternalPlayer } from './api'
 import type { PlaybackSession } from './types'
 
 type Props = {
   session: PlaybackSession
+  title?: string
+  gstreamerReady?: boolean
+  gstreamerMissing?: string | null
   onRestart?: () => void
+  onNotice?: (kind: 'info' | 'success' | 'error', msg: string) => void
 }
 
 function formatOffset(sec: number): string {
@@ -48,7 +54,14 @@ const FWD_JUMPS = [
   { label: '+1m', delta: 60 },
 ]
 
-export function TimeShiftPlayer({ session, onRestart }: Props) {
+export function TimeShiftPlayer({
+  session,
+  title,
+  gstreamerReady = true,
+  gstreamerMissing,
+  onRestart,
+  onNotice,
+}: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const [playing, setPlaying] = useState(true)
@@ -60,9 +73,11 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
   const [currentTime, setCurrentTime] = useState(0)
   const [loading, setLoading] = useState(true)
   const [playerError, setPlayerError] = useState<string | null>(null)
+  const [forceEmbedded, setForceEmbedded] = useState(false)
 
   const resolvedSrc = mediaUrl(session.url)
   const isReady = session.state === 'playing' && Boolean(resolvedSrc)
+  const blockedByGstreamer = !gstreamerReady && !forceEmbedded
 
   useEffect(() => {
     const video = videoRef.current
@@ -79,8 +94,8 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !isReady) {
-      setLoading(session.state === 'starting')
+    if (!video || !isReady || blockedByGstreamer) {
+      setLoading(session.state === 'starting' && !blockedByGstreamer)
       return
     }
 
@@ -163,7 +178,7 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
       video.removeAttribute('src')
       video.load()
     }
-  }, [isReady, resolvedSrc, session.buffer_minutes, session.state])
+  }, [isReady, resolvedSrc, session.buffer_minutes, session.state, blockedByGstreamer])
 
   const seekBy = (delta: number) => {
     const video = videoRef.current
@@ -196,6 +211,19 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
     else el.requestFullscreen().catch(() => undefined)
   }
 
+  const handleOpenExternal = async () => {
+    if (!resolvedSrc) return
+    try {
+      const player = await openInExternalPlayer(resolvedSrc, title || 'StreamX Time-Shift')
+      onNotice?.('success', `Opened time-shift buffer in ${player}`)
+    } catch (err) {
+      onNotice?.(
+        'error',
+        err instanceof Error ? err.message : 'Could not launch external player.'
+      )
+    }
+  }
+
   const behindLive = Math.max(0, seekEnd - currentTime)
   const atLiveEdge = behindLive <= 6
   const windowDuration = Math.max(0, seekEnd - seekStart)
@@ -204,16 +232,53 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
   return (
     <div ref={containerRef} className="overflow-hidden rounded-md border border-[#222c3a] bg-[#080b10]">
       <div className="relative aspect-video w-full bg-black">
-        <video
-          ref={videoRef}
-          playsInline
-          autoPlay
-          muted={muted}
-          onClick={togglePlay}
-          className="h-full w-full cursor-pointer object-contain"
-        />
+        {!blockedByGstreamer && (
+          <video
+            ref={videoRef}
+            playsInline
+            autoPlay
+            muted={muted}
+            onClick={togglePlay}
+            className="h-full w-full cursor-pointer object-contain"
+          />
+        )}
 
-        {loading && !displayError && (
+        {blockedByGstreamer && !displayError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#080c12] px-6 text-center">
+            <AlertTriangle className="h-5 w-5 text-[#f59e0b]" />
+            <div className="space-y-1">
+              <div className="font-display text-xs font-semibold text-white">
+                Time-shift buffer is recording — embedded WebView player paused
+              </div>
+              <p className="mx-auto max-w-md text-[11px] leading-relaxed text-[#9aa8bc]">
+                {gstreamerMissing || 'GStreamer element autoaudiosink not found.'} Install{' '}
+                <span className="font-mono text-[#e6edf5]">gst-plugins-good</span> to play directly
+                inside WebKitGTK, or open the live ring buffer in an external player.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {isTauriRuntime() && isReady && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenExternal()}
+                  className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-3 py-1.5 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open Buffer in External Player
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setForceEmbedded(true)}
+                className="rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+              >
+                Try Embedded Anyway
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loading && !displayError && !blockedByGstreamer && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080c]/80">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#222c3a] border-t-[#00d4b8]" />
             <span className="text-xs text-[#9aa8bc]">
@@ -356,6 +421,17 @@ export function TimeShiftPlayer({ session, onRestart }: Props) {
               className="studio-slider w-16"
               aria-label="Time-shift volume"
             />
+
+            {isTauriRuntime() && isReady && (
+              <button
+                type="button"
+                onClick={() => void handleOpenExternal()}
+                className="flex h-7 w-7 items-center justify-center rounded border border-[#222c3a] bg-[#131a24] text-[#cbd5e1] hover:text-[#00d4b8]"
+                title="Open in External Player (mpv / VLC / ffplay)"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
 
             <button
               type="button"

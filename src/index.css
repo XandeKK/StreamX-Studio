@@ -3,6 +3,10 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
   html,
   body,
   #root {
@@ -10,6 +14,21 @@
     background-color: #090c11;
     color: #e6edf5;
     font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+    color-scheme: dark;
+  }
+
+  select,
+  option,
+  optgroup {
+    background-color: #0b0f15;
+    color: #e6edf5;
+    color-scheme: dark;
+  }
+
+  input,
+  textarea,
+  button {
+    color-scheme: dark;
   }
 
   * {

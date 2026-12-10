@@ -111,6 +111,8 @@ export type HealthInfo = {
   }
   ffmpeg: boolean
   ffprobe: boolean
+  gstreamer_ready?: boolean
+  gstreamer_missing?: string | null
 }
 
 export type DiagnosticsInfo = {
@@ -121,6 +123,8 @@ export type DiagnosticsInfo = {
   }
   ffmpeg: string | null
   ffprobe: string | null
+  gstreamer_ready?: boolean
+  gstreamer_missing?: string | null
   database: string
   recording_dir: string
 }

@@ -67,6 +67,7 @@ import {
   StreamDetailModal,
   StreamEditorModal,
 } from './components/Modals'
+import { StudioSelect } from './components/StudioSelect'
 import {
   clearResumePosition,
   formatBitrate,
@@ -982,17 +983,13 @@ export default function App() {
                             className="w-48 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
                           />
                         </div>
-                        <select
+                        <StudioSelect
                           value={groupFilter}
-                          onChange={(e) => setGroupFilter(e.target.value)}
-                          className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1] focus:border-[#00d4b8] focus:outline-none"
-                        >
-                          {groups.map((g) => (
-                            <option key={g} value={g}>
-                              {g}
-                            </option>
-                          ))}
-                        </select>
+                          options={groups}
+                          onChange={setGroupFilter}
+                          className="w-36"
+                          ariaLabel="Filter by group"
+                        />
                       </div>
                     </div>
 
@@ -1172,17 +1169,13 @@ export default function App() {
                       · Previews run independently of FFmpeg recordings
                     </div>
                     <div className="flex items-center gap-2">
-                      <select
+                      <StudioSelect
                         value={groupFilter}
-                        onChange={(e) => setGroupFilter(e.target.value)}
-                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1]"
-                      >
-                        {groups.map((g) => (
-                          <option key={g} value={g}>
-                            {g}
-                          </option>
-                        ))}
-                      </select>
+                        options={groups}
+                        onChange={setGroupFilter}
+                        className="w-36"
+                        ariaLabel="Filter monitors by group"
+                      />
                       <div className="flex rounded border border-[#222c3a] bg-[#10151d] p-0.5 text-xs">
                         <button
                           type="button"
@@ -1276,10 +1269,14 @@ export default function App() {
                               <VideoPreview
                                 src={stream.preview?.url || ''}
                                 active={previewActive}
+                                title={stream.name}
                                 muted
                                 compact
+                                gstreamerReady={health?.gstreamer_ready ?? true}
+                                gstreamerMissing={health?.gstreamer_missing}
                                 errorText={stream.preview?.error}
                                 onRetry={() => void handleStartPreview(stream)}
+                                onNotice={pushToast}
                               />
                             </div>
                           </div>
@@ -1576,17 +1573,13 @@ export default function App() {
                           className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
                         />
                       </div>
-                      <select
+                      <StudioSelect
                         value={groupFilter}
-                        onChange={(e) => setGroupFilter(e.target.value)}
-                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1]"
-                      >
-                        {groups.map((g) => (
-                          <option key={g} value={g}>
-                            {g}
-                          </option>
-                        ))}
-                      </select>
+                        options={groups}
+                        onChange={setGroupFilter}
+                        className="w-36"
+                        ariaLabel="Filter stream manager by group"
+                      />
                     </div>
                     <span className="font-mono text-xs tabular-nums text-[#7c8da3]">
                       {filteredStreams.length} source{filteredStreams.length === 1 ? '' : 's'}
@@ -2163,6 +2156,18 @@ export default function App() {
                             {health?.ffprobe ? 'Available' : 'Missing'}
                           </dd>
                         </div>
+                        <div className="py-2.5 flex items-center justify-between">
+                          <dt className="text-[#7c8da3]">WebView Media</dt>
+                          <dd
+                            className={`font-mono ${
+                              (health?.gstreamer_ready ?? true)
+                                ? 'text-[#00d4b8]'
+                                : 'text-[#f59e0b]'
+                            }`}
+                          >
+                            {(health?.gstreamer_ready ?? true) ? 'Ready' : 'Missing autoaudiosink'}
+                          </dd>
+                        </div>
                         <div className="py-2.5">
                           <dt className="text-[#7c8da3]">State Database</dt>
                           <dd className="mt-0.5 break-all font-mono text-[11px] text-[#9aa8bc]">
@@ -2201,6 +2206,8 @@ export default function App() {
           stream={detailStream}
           initialMode={detailState.mode}
           busyAction={busyAction}
+          gstreamerReady={health?.gstreamer_ready ?? true}
+          gstreamerMissing={health?.gstreamer_missing}
           onClose={() => setDetailState(null)}
           onStartRecord={(s) => void handleStartRecord(s)}
           onStopRecord={(s) => void handleStopRecord(s)}
@@ -2211,14 +2218,18 @@ export default function App() {
           onProbe={(s) => void handleProbe(s)}
           onEdit={(s) => setEditorState({ open: true, editing: s })}
           onRequestDelete={requestDeleteStream}
+          onNotice={pushToast}
         />
       )}
 
       {playingRec && (
         <RecordingPlayerModal
           recording={playingRec}
+          gstreamerReady={health?.gstreamer_ready ?? true}
+          gstreamerMissing={health?.gstreamer_missing}
           onClose={() => setPlayingRec(null)}
           onResumeUpdated={() => setResumeMap(loadResumeMap())}
+          onNotice={pushToast}
         />
       )}
 

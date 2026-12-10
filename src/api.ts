@@ -218,6 +218,13 @@ export async function openExternalBrowser(url: string): Promise<boolean> {
   return false
 }
 
+export async function openInExternalPlayer(url: string, title?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('External desktop player is available in the Tauri desktop app.')
+  }
+  return tauriCall<string>('open_in_external_player', { url, title: title || null })
+}
+
 export type StudioEventHandlers = {
   onSnapshot?: (data: {
     streams?: StreamItem[]

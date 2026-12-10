@@ -933,6 +933,8 @@ async function createApp() {
       streamlink: { installed: true, version: 'Native JS + Stripchat' },
       ffmpeg: hasFfmpeg,
       ffprobe: hasFfprobe,
+      gstreamer_ready: true,
+      gstreamer_missing: null,
     })
   })
 
@@ -1219,6 +1221,8 @@ async function createApp() {
       streamlink: { installed: true, version: 'Native Stripchat + HLS Engine' },
       ffmpeg: hasFfmpeg ? 'ffmpeg' : null,
       ffprobe: hasFfprobe ? 'ffprobe' : null,
+      gstreamer_ready: true,
+      gstreamer_missing: null,
       database: STATE_FILE,
       recording_dir: state.settings.recording_dir,
     })

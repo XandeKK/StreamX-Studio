@@ -19,12 +19,14 @@ import {
 import {
   isTauriRuntime,
   openExternalBrowser,
+  openInExternalPlayer,
   openPath,
   probeUrl,
   recordingFileUrl,
 } from '../api'
 import { TimeShiftPlayer } from '../TimeShiftPlayer'
 import { VideoPreview } from '../VideoPreview'
+import { StudioSelect } from './StudioSelect'
 import type { ProbeResult, RecordingItem, StreamItem, StreamPayload } from '../types'
 import {
   formatBitrate,
@@ -297,32 +299,30 @@ export function StreamEditorModal({
               <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
                 Preferred Quality
               </label>
-              <select
+              <StudioSelect
+                size="md"
                 value={quality}
-                onChange={(e) => setQuality(e.target.value)}
-                className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 text-sm text-white focus:border-[#00d4b8] focus:outline-none"
-              >
-                {availableQualities.map((q) => (
-                  <option key={q} value={q}>
-                    {q}
-                  </option>
-                ))}
-              </select>
+                options={availableQualities}
+                onChange={setQuality}
+                ariaLabel="Preferred quality"
+              />
             </div>
 
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
                 Recording Container
               </label>
-              <select
+              <StudioSelect
+                size="md"
                 value={container}
-                onChange={(e) => setContainer(e.target.value as 'mkv' | 'mp4' | 'ts')}
-                className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 text-sm text-white focus:border-[#00d4b8] focus:outline-none"
-              >
-                <option value="mkv">MKV (Crash-safe Matroska)</option>
-                <option value="mp4">MP4 (Faststart broad playback)</option>
-                <option value="ts">TS (Raw MPEG transport stream)</option>
-              </select>
+                options={[
+                  { value: 'mkv', label: 'MKV (Crash-safe Matroska)' },
+                  { value: 'mp4', label: 'MP4 (Faststart broad playback)' },
+                  { value: 'ts', label: 'TS (Raw MPEG transport stream)' },
+                ]}
+                onChange={(val) => setContainer(val as 'mkv' | 'mp4' | 'ts')}
+                ariaLabel="Recording container"
+              />
             </div>
           </div>
 
@@ -393,6 +393,8 @@ type StreamDetailModalProps = {
   stream: StreamItem
   initialMode?: 'preview' | 'timeshift'
   busyAction: string | null
+  gstreamerReady?: boolean
+  gstreamerMissing?: string | null
   onClose: () => void
   onStartRecord: (stream: StreamItem) => void
   onStopRecord: (stream: StreamItem) => void
@@ -403,12 +405,15 @@ type StreamDetailModalProps = {
   onProbe: (stream: StreamItem) => void
   onEdit: (stream: StreamItem) => void
   onRequestDelete: (stream: StreamItem) => void
+  onNotice?: (kind: 'info' | 'success' | 'error', msg: string) => void
 }
 
 export function StreamDetailModal({
   stream,
   initialMode = 'preview',
   busyAction,
+  gstreamerReady = true,
+  gstreamerMissing,
   onClose,
   onStartRecord,
   onStopRecord,
@@ -419,6 +424,7 @@ export function StreamDetailModal({
   onProbe,
   onEdit,
   onRequestDelete,
+  onNotice,
 }: StreamDetailModalProps) {
   const [mode, setMode] = useState<'preview' | 'timeshift'>(initialMode)
   const isRecording = isRecordingActiveState(stream.session?.state)
@@ -505,7 +511,10 @@ export function StreamDetailModal({
               <VideoPreview
                 src={stream.preview?.url || ''}
                 active={stream.preview?.state === 'playing' || stream.preview?.state === 'starting'}
+                title={stream.name}
                 muted={false}
+                gstreamerReady={gstreamerReady}
+                gstreamerMissing={gstreamerMissing}
                 statusText={
                   stream.preview?.state === 'starting'
                     ? 'Opening direct HLS feed…'
@@ -513,6 +522,7 @@ export function StreamDetailModal({
                 }
                 errorText={stream.preview?.error}
                 onRetry={() => onStartPreview(stream)}
+                onNotice={onNotice}
               />
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-[#8b9bb0]">
@@ -546,7 +556,11 @@ export function StreamDetailModal({
               {stream.timeshift ? (
                 <TimeShiftPlayer
                   session={stream.timeshift}
+                  title={`${stream.name} (Time-Shift)`}
+                  gstreamerReady={gstreamerReady}
+                  gstreamerMissing={gstreamerMissing}
                   onRestart={() => onStartTimeShift(stream)}
+                  onNotice={onNotice}
                 />
               ) : (
                 <div className="flex aspect-video flex-col items-center justify-center gap-3 rounded-md border border-[#222c3a] bg-[#070a0f] text-center">
@@ -749,19 +763,27 @@ export function StreamDetailModal({
 
 type RecordingPlayerModalProps = {
   recording: RecordingItem
+  gstreamerReady?: boolean
+  gstreamerMissing?: string | null
   onClose: () => void
   onResumeUpdated: () => void
+  onNotice?: (kind: 'info' | 'success' | 'error', msg: string) => void
 }
 
 export function RecordingPlayerModal({
   recording,
+  gstreamerReady = true,
+  gstreamerMissing,
   onClose,
   onResumeUpdated,
+  onNotice,
 }: RecordingPlayerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [speed, setSpeed] = useState(1)
   const [resumedFrom, setResumedFrom] = useState<number | null>(null)
+  const [forceEmbedded, setForceEmbedded] = useState(false)
   const src = recordingFileUrl(recording.id)
+  const blockedByGstreamer = !gstreamerReady && !forceEmbedded
 
   useEffect(() => {
     const video = videoRef.current
@@ -792,6 +814,18 @@ export function RecordingPlayerModal({
       onResumeUpdated()
     }
     onClose()
+  }
+
+  const handleExternalPlay = async () => {
+    try {
+      const player = await openInExternalPlayer(recording.path || src, recording.stream_name)
+      onNotice?.('success', `Opened recording in ${player}`)
+    } catch (err) {
+      onNotice?.(
+        'error',
+        err instanceof Error ? err.message : 'Could not launch external player.'
+      )
+    }
   }
 
   return (
@@ -829,16 +863,51 @@ export function RecordingPlayerModal({
         </div>
 
         <div className="bg-black">
-          <video
-            ref={videoRef}
-            src={src}
-            controls
-            autoPlay
-            playsInline
-            onLoadedMetadata={handleLoadedMetadata}
-            onTimeUpdate={handleTimeUpdate}
-            className="aspect-video w-full bg-black"
-          />
+          {blockedByGstreamer ? (
+            <div className="flex aspect-video flex-col items-center justify-center gap-3 bg-[#080c12] px-6 text-center">
+              <AlertTriangle className="h-6 w-6 text-[#f59e0b]" />
+              <div className="space-y-1">
+                <div className="font-display text-sm font-semibold text-white">
+                  Embedded WebView playback paused — missing GStreamer audio plugin
+                </div>
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-[#9aa8bc]">
+                  {gstreamerMissing || 'GStreamer element autoaudiosink not found.'} Install{' '}
+                  <span className="font-mono text-[#e6edf5]">gst-plugins-good</span> to play inside
+                  the app window, or open the recording directly in your desktop player.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExternalPlay()}
+                    className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-3.5 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Play in External Player
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setForceEmbedded(true)}
+                  className="rounded border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs text-[#cbd5e1] hover:text-white"
+                >
+                  Try Embedded Anyway
+                </button>
+              </div>
+            </div>
+          ) : (
+            <video
+              ref={videoRef}
+              src={src}
+              controls
+              autoPlay
+              playsInline
+              onLoadedMetadata={handleLoadedMetadata}
+              onTimeUpdate={handleTimeUpdate}
+              className="aspect-video w-full bg-black"
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#222c3a] bg-[#0d1219] px-5 py-2.5 text-xs text-[#8b9bb0]">
