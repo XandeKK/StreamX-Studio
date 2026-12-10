@@ -12,7 +12,9 @@
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "tauri:android:init": "tauri android init",
+    "tauri:android:build": "tauri android build --apk"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

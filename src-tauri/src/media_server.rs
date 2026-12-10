@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::hls_capture::rewrite_passthrough_playlist;
 use crate::stripchat::decrypt_mouflon_playlist;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -70,8 +71,11 @@ async fn hls_proxy(
                     .into_response();
             }
             let raw_text = res.text().await.unwrap_or_default();
-            let decrypted = decrypt_mouflon_playlist(&raw_text, target, params.mode.as_deref());
-            let mut response = (StatusCode::OK, decrypted).into_response();
+            let output_playlist = match params.mode.as_deref() {
+                Some("passthrough") => rewrite_passthrough_playlist(&raw_text, target),
+                other => decrypt_mouflon_playlist(&raw_text, target, other),
+            };
+            let mut response = (StatusCode::OK, output_playlist).into_response();
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),

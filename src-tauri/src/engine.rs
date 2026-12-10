@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::hls_capture::{probe_hls_is_fmp4, run_native_hls_recording, run_native_hls_timeshift};
 use crate::models::{
     AvailabilityInfo, DiagnosticsInfo, DiskInfo, HealthInfo, OkResponse, PlaybackSession,
     PreviewInfo, ProbeResult, RecordingSession, RecordingView, ResolverStatus, Settings,
@@ -399,7 +400,7 @@ impl StudioEngine {
             ffmpeg: if self.inner.has_ffmpeg {
                 Some("ffmpeg".to_string())
             } else {
-                None
+                Some("Native Rust HLS Capture".to_string())
             },
             ffprobe: if self.inner.has_ffprobe {
                 Some("ffprobe".to_string())
@@ -762,11 +763,7 @@ impl StudioEngine {
             .get_stream(stream_id)?
             .ok_or_else(|| "Stream not found.".to_string())?;
 
-        if !self.inner.has_ffmpeg {
-            return Err(
-                "FFmpeg was not found in PATH. Install FFmpeg to enable recording.".to_string(),
-            );
-        }
+        let use_native_hls = !self.inner.has_ffmpeg;
 
         let settings = self.inner.db.get_settings()?;
         {
@@ -792,10 +789,23 @@ impl StudioEngine {
         let safe_stamp = Utc::now().format("%Y-%m-%dT%H-%M-%S").to_string();
         let base_name = format!("{}_{}", sanitize_filename(&stream.name), safe_stamp);
         let segment_minutes = settings.segment_minutes_u64();
-        let output_path = if segment_minutes > 0 {
-            rec_dir.join(format!("{base_name}_%03d.{}", stream.container))
+
+        let effective_container = if use_native_hls {
+            if is_stripchat_url(&stream.url)
+                || probe_hls_is_fmp4(&self.inner.http, &initial_input).await
+            {
+                "mp4".to_string()
+            } else {
+                "ts".to_string()
+            }
         } else {
-            rec_dir.join(format!("{base_name}.{}", stream.container))
+            stream.container.clone()
+        };
+
+        let output_path = if !use_native_hls && segment_minutes > 0 {
+            rec_dir.join(format!("{base_name}_%03d.{effective_container}"))
+        } else {
+            rec_dir.join(format!("{base_name}.{effective_container}"))
         };
         let output_str = output_path.to_string_lossy().to_string();
 
@@ -803,7 +813,7 @@ impl StudioEngine {
             stream.id,
             &stream.name,
             &output_str,
-            &stream.container,
+            &effective_container,
             &stamp,
         )?;
 
@@ -847,6 +857,97 @@ impl StudioEngine {
         let stream_clone = stream.clone();
         let rec_id = rec_row.id;
         let retry_secs = settings.retry_seconds_u64();
+
+        if use_native_hls {
+            tokio::spawn(async move {
+                let mut transitioned = false;
+                let res = run_native_hls_recording(
+                    &engine.inner.http,
+                    &initial_input,
+                    &output_path,
+                    &mut stop_rx,
+                    |bytes| {
+                        if !transitioned && bytes > 0 {
+                            transitioned = true;
+                            let mut snap_to_emit = None;
+                            {
+                                let mut recs = engine.inner.active_recordings.lock().unwrap();
+                                if let Some(r) = recs.get_mut(&rec_id) {
+                                    r.state = "recording".to_string();
+                                    engine
+                                        .inner
+                                        .db
+                                        .update_recording_status(rec_id, "recording", None, None);
+                                    snap_to_emit = Some(Self::recording_snapshot(r));
+                                }
+                            }
+                            if let Some(s) = snap_to_emit {
+                                engine.emit_event("streamx://recording", &s);
+                            }
+                        }
+                    },
+                )
+                .await;
+
+                let final_size = file_size_safe(&output_str);
+                let ended_at = Utc::now().to_rfc3339();
+                let final_snap = {
+                    let mut recs = engine.inner.active_recordings.lock().unwrap();
+                    let mut map = engine.inner.stream_recording_map.lock().unwrap();
+                    if map.get(&stream_clone.id) == Some(&rec_id) {
+                        map.remove(&stream_clone.id);
+                    }
+                    if let Some(mut r) = recs.remove(&rec_id) {
+                        match res {
+                            Ok(_) if final_size > 0 => {
+                                r.state = "completed".to_string();
+                                r.error = None;
+                            }
+                            Ok(_) => {
+                                r.state = "error".to_string();
+                                r.error = Some("No media segments received from stream.".to_string());
+                            }
+                            Err(e) if final_size > 0 => {
+                                r.state = "interrupted".to_string();
+                                r.error = Some(e);
+                            }
+                            Err(e) => {
+                                r.state = "error".to_string();
+                                r.error = Some(e);
+                            }
+                        }
+                        engine.inner.db.update_recording_status(
+                            rec_id,
+                            &r.state,
+                            Some(&ended_at),
+                            r.error.as_deref(),
+                        );
+                        Some(Self::recording_snapshot(&r))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = final_snap {
+                    if snap.state == "completed" {
+                        engine
+                            .inner
+                            .db
+                            .add_log("info", &format!("Recording completed: {}", stream_clone.name));
+                    } else {
+                        engine.inner.db.add_log(
+                            "error",
+                            &format!(
+                                "Recording ended ({}): {}",
+                                stream_clone.name,
+                                snap.error.as_deref().unwrap_or("unknown error")
+                            ),
+                        );
+                    }
+                    engine.emit_event("streamx://recording-finished", &snap);
+                }
+            });
+            return Ok(initial_snap);
+        }
 
         tokio::spawn(async move {
             let mut input_url = initial_input;
@@ -1208,12 +1309,33 @@ impl StudioEngine {
         let started = now_unix_secs();
 
         if !self.inner.has_ffmpeg {
-            return Ok(PreviewInfo {
-                state: "error".to_string(),
-                url,
-                error: Some("FFmpeg was not found in PATH.".to_string()),
+            let proxy_url = build_hls_proxy_url(self.inner.media_port, &stream.url, "passthrough");
+            let info = PreviewInfo {
+                state: "playing".to_string(),
+                url: proxy_url.clone(),
+                error: None,
                 started_at: started,
-            });
+            };
+            self.inner.active_previews.lock().unwrap().insert(
+                stream.id,
+                ActivePreview {
+                    state: "playing".to_string(),
+                    url: proxy_url,
+                    error: None,
+                    started_at_secs: started,
+                    dir,
+                    stop_tx: None,
+                },
+            );
+            self.inner.db.add_log(
+                "info",
+                &format!("Preview started (direct HLS proxy): {}", stream.name),
+            );
+            self.emit_event(
+                "streamx://stream-status",
+                &serde_json::json!({ "stream_id": stream.id }),
+            );
+            return Ok(info);
         }
 
         let settings = self.inner.db.get_settings()?;
@@ -1400,20 +1522,7 @@ impl StudioEngine {
         let started_secs = now_unix_secs();
         let session_id = format!("ts-{}-{}", stream.id, started_secs as u64);
 
-        if !self.inner.has_ffmpeg {
-            return Ok(PlaybackSession {
-                session_id,
-                stream_id: stream.id,
-                state: "error".to_string(),
-                error: Some("FFmpeg was not found in PATH.".to_string()),
-                url,
-                started_at: started_secs,
-                buffer_minutes,
-                buffer_seconds: 0.0,
-                storage_bytes: 0,
-            });
-        }
-
+        let use_native_hls = !self.inner.has_ffmpeg;
         let (input_url, _, _) = self.resolve_playable_input(&stream).await?;
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
@@ -1440,6 +1549,52 @@ impl StudioEngine {
         let sid = stream.id;
         let playlist_clone = playlist.clone();
         let dir_clone = dir.clone();
+
+        if use_native_hls {
+            tokio::spawn(async move {
+                let res = run_native_hls_timeshift(
+                    &engine.inner.http,
+                    &input_url,
+                    &dir_clone,
+                    buffer_minutes,
+                    max_storage_bytes,
+                    &mut stop_rx,
+                    || {
+                        let mut changed = false;
+                        if let Some(ts) = engine.inner.active_timeshifts.lock().unwrap().get_mut(&sid)
+                        {
+                            if ts.state == "starting" {
+                                ts.state = "playing".to_string();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            engine.emit_event(
+                                "streamx://stream-status",
+                                &serde_json::json!({ "stream_id": sid }),
+                            );
+                        }
+                    },
+                )
+                .await;
+
+                if let Err(err) = res {
+                    if let Some(ts) = engine.inner.active_timeshifts.lock().unwrap().get_mut(&sid) {
+                        ts.state = "error".to_string();
+                        ts.error = Some(err);
+                    }
+                    engine.emit_event(
+                        "streamx://stream-status",
+                        &serde_json::json!({ "stream_id": sid }),
+                    );
+                }
+            });
+
+            self.inner
+                .db
+                .add_log("info", &format!("Time-shift session started (native HLS): {}", stream.name));
+            return Ok(initial_snap);
+        }
 
         tokio::spawn(async move {
             let args: Vec<String> = vec![

@@ -1,5 +1,6 @@
 mod db;
 mod engine;
+mod hls_capture;
 mod media_server;
 mod models;
 mod stripchat;
