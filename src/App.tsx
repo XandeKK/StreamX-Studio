@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -16,8 +16,8 @@ import {
   LayoutGrid,
   ListVideo,
   Loader2,
-  Menu,
   Monitor,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -96,6 +96,12 @@ type Toast = {
   id: number
   kind: 'info' | 'success' | 'error'
   text: string
+}
+
+declare global {
+  interface Window {
+    __streamxHandleBack?: () => boolean
+  }
 }
 
 const DEFAULT_SYSTEM: SystemInfo = {
@@ -256,6 +262,87 @@ export default function App() {
         .catch(() => undefined)
     }
   }, [nav])
+
+  // Android Tauri & mobile web double-back exit guard
+  const backHandlerRef = useRef<() => boolean>(() => false)
+  const lastWebBackAtRef = useRef<number>(0)
+
+  backHandlerRef.current = () => {
+    if (confirmState) {
+      if (!confirmBusy) setConfirmState(null)
+      return true
+    }
+    if (playingRec) {
+      setPlayingRec(null)
+      return true
+    }
+    if (detailState) {
+      const openStream = streams.find((s) => s.id === detailState.streamId)
+      if (openStream?.timeshift) {
+        void stopTimeShift(openStream.id).catch(() => undefined)
+      }
+      setDetailState(null)
+      return true
+    }
+    if (editorState.open) {
+      setEditorState({ open: false })
+      return true
+    }
+    if (mobileMenuOpen) {
+      setMobileMenuOpen(false)
+      return true
+    }
+    if (nav !== 'overview') {
+      setNav('overview')
+      return true
+    }
+    return false
+  }
+
+  useEffect(() => {
+    window.__streamxHandleBack = () => backHandlerRef.current()
+
+    if (isTauriRuntime()) {
+      return () => {
+        delete window.__streamxHandleBack
+      }
+    }
+
+    // Mobile web / PWA double-back guard via History API sentinel
+    try {
+      window.history.pushState({ streamxGuard: true }, '')
+    } catch {
+      // ignore restricted history environments
+    }
+
+    const onPopState = () => {
+      if (backHandlerRef.current()) {
+        try {
+          window.history.pushState({ streamxGuard: true }, '')
+        } catch {
+          // ignore
+        }
+        return
+      }
+      const now = Date.now()
+      if (now - lastWebBackAtRef.current <= 2000) {
+        return
+      }
+      lastWebBackAtRef.current = now
+      pushToast('info', 'Pressione voltar novamente para sair')
+      try {
+        window.history.pushState({ streamxGuard: true }, '')
+      } catch {
+        // ignore
+      }
+    }
+
+    window.addEventListener('popstate', onPopState)
+    return () => {
+      delete window.__streamxHandleBack
+      window.removeEventListener('popstate', onPopState)
+    }
+  }, [pushToast])
 
   // Derived metrics
   const activeRecordingStreams = useMemo(
@@ -613,22 +700,13 @@ export default function App() {
       ? Math.min(100, Math.round(((system.disk.total - system.disk.free) / system.disk.total) * 100))
       : 0
 
-  return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#090c11] text-[#e6edf5]">
-      {/* Mobile sidebar backdrop */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-30 bg-black/60 lg:hidden"
-          onClick={() => setMobileMenuOpen(false)}
-        />
-      )}
+  const isSecondaryNav =
+    nav === 'streams' || nav === 'browser' || nav === 'logs' || nav === 'settings'
 
-      {/* Sidebar */}
-      <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-[244px] shrink-0 flex-col border-r border-[#222c3a] bg-[#0c1017] transition-transform duration-150 lg:static lg:translate-x-0 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
-      >
+  return (
+    <div className="flex h-[100dvh] w-screen overflow-hidden bg-[#090c11] text-[#e6edf5]">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex w-[244px] shrink-0 flex-col border-r border-[#222c3a] bg-[#0c1017]">
         {/* Brand Header */}
         <div className="flex h-14 items-center justify-between border-b border-[#222c3a] px-4">
           <div className="flex items-center gap-2.5">
@@ -756,83 +834,84 @@ export default function App() {
 
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#222c3a] bg-[#0c1017] px-5">
-          <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="rounded p-1.5 text-[#9aa8bc] hover:bg-[#161d27] hover:text-white lg:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <h1 className="truncate font-display text-base font-bold text-white">
-                {viewTitles[nav].title}
-              </h1>
-              <p className="hidden truncate text-xs text-[#7c8da3] sm:block">
-                {viewTitles[nav].subtitle}
-              </p>
+        {/* Top Bar (safe-area aware for Android edge-to-edge) */}
+        <header className="pt-safe shrink-0 border-b border-[#222c3a] bg-[#0c1017]/95 backdrop-blur-md">
+          <div className="flex h-14 items-center justify-between gap-3 px-4 lg:px-5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#00d4b8]/40 bg-[#00d4b8]/10 text-[#00d4b8] lg:hidden">
+                <Monitor className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="truncate font-display text-[15px] font-bold text-white lg:text-base">
+                  {viewTitles[nav].title}
+                </h1>
+                <p className="hidden truncate text-xs text-[#7c8da3] lg:block">
+                  {viewTitles[nav].subtitle}
+                </p>
+              </div>
             </div>
-          </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {activeRecordingStreams.length > 0 && (
+            <div className="flex shrink-0 items-center gap-2">
+              {activeRecordingStreams.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setNav('recordings')}
+                  className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#f43f5e]/40 bg-[#f43f5e]/10 px-2.5 text-xs font-medium text-[#fda4af] hover:bg-[#f43f5e]/20 lg:h-8 lg:rounded"
+                >
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                  <span className="font-mono tabular-nums">{activeRecordingStreams.length}</span> REC
+                </button>
+              )}
+
+              {(nav === 'overview' || nav === 'streams' || nav === 'monitors') && streams.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busyAction === 'probe-all'}
+                  onClick={() => void handleProbeAll()}
+                  className="hidden lg:inline-flex items-center gap-1.5 whitespace-nowrap rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white disabled:opacity-50"
+                >
+                  {busyAction === 'probe-all' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <SearchCheck className="h-3.5 w-3.5" />
+                  )}
+                  Probe All
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => setNav('recordings')}
-                className="inline-flex items-center gap-2 whitespace-nowrap rounded border border-[#f43f5e]/40 bg-[#f43f5e]/10 px-2.5 py-1.5 text-xs font-medium text-[#fda4af] hover:bg-[#f43f5e]/20"
+                onClick={() => void refreshAll(false)}
+                title="Refresh studio state"
+                aria-label="Refresh studio state"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#2a3647] bg-[#161d27] text-[#9aa8bc] active:scale-95 hover:text-white lg:h-8 lg:w-8 lg:rounded"
               >
-                <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
-                <span className="font-mono tabular-nums">{activeRecordingStreams.length}</span> REC
+                <RefreshCw className="h-4 w-4 lg:h-3.5 lg:w-3.5" />
               </button>
-            )}
 
-            {(nav === 'overview' || nav === 'streams' || nav === 'monitors') && streams.length > 0 && (
               <button
                 type="button"
-                disabled={busyAction === 'probe-all'}
-                onClick={() => void handleProbeAll()}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white disabled:opacity-50"
+                onClick={() => setEditorState({ open: true, editing: null })}
+                aria-label="Add stream source"
+                className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#00d4b8] px-3 text-xs font-semibold text-[#051412] active:scale-95 hover:bg-[#19e6cb] lg:h-8 lg:rounded lg:px-3.5"
               >
-                {busyAction === 'probe-all' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <SearchCheck className="h-3.5 w-3.5" />
-                )}
-                Probe All
+                <Plus className="h-4 w-4 lg:h-3.5 lg:w-3.5" />
+                <span className="hidden sm:inline">Add Source</span>
+                <span className="sm:hidden">Add</span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void refreshAll(false)}
-              title="Refresh studio state"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[#2a3647] bg-[#161d27] text-[#9aa8bc] hover:text-white"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setEditorState({ open: true, editing: null })}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded bg-[#00d4b8] px-3.5 py-1.5 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Source
-            </button>
+            </div>
           </div>
         </header>
 
         {/* Main Workspace Canvas */}
-        <main className="flex-1 overflow-y-auto p-5 lg:p-6">
+        <main className="flex-1 overflow-y-auto px-4 pt-4 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] lg:p-6">
           {initialLoading ? (
             <div className="flex h-64 flex-col items-center justify-center gap-2 text-sm text-[#7c8da3]">
               <Loader2 className="h-6 w-6 animate-spin text-[#00d4b8]" />
               <span>Initializing StreamX Studio…</span>
             </div>
           ) : (
-            <div className="mx-auto max-w-[1440px] space-y-6">
+            <div className="mx-auto max-w-[1440px] space-y-5 lg:space-y-6">
               {/* Low disk warning banner */}
               {system.disk.low && (
                 <div className="flex items-center justify-between gap-3 rounded-md border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-4 py-2.5 text-xs text-[#fcd34d]">
@@ -857,10 +936,10 @@ export default function App() {
               {nav === 'overview' && (
                 <>
                   {/* KPI Strip */}
-                  <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                  <section className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
+                    <div className="rounded-xl border border-[#222c3a] bg-[#10151d] p-3.5 lg:rounded-md lg:p-4">
                       <div className="text-xs text-[#7c8da3]">Active Recordings</div>
-                      <div className="mt-2 flex items-baseline justify-between">
+                      <div className="mt-1.5 flex items-baseline justify-between lg:mt-2">
                         <span className="font-display text-2xl font-bold tabular-nums text-white">
                           {activeRecordingStreams.length}
                         </span>
@@ -870,9 +949,9 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                    <div className="rounded-xl border border-[#222c3a] bg-[#10151d] p-3.5 lg:rounded-md lg:p-4">
                       <div className="text-xs text-[#7c8da3]">Configured Sources</div>
-                      <div className="mt-2 flex items-baseline justify-between">
+                      <div className="mt-1.5 flex items-baseline justify-between lg:mt-2">
                         <span className="font-display text-2xl font-bold tabular-nums text-white">
                           {streams.length}
                         </span>
@@ -882,10 +961,10 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                    <div className="rounded-xl border border-[#222c3a] bg-[#10151d] p-3.5 lg:rounded-md lg:p-4">
                       <div className="text-xs text-[#7c8da3]">Archive Footprint</div>
-                      <div className="mt-2 flex items-baseline justify-between">
-                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                      <div className="mt-1.5 flex items-baseline justify-between lg:mt-2">
+                        <span className="font-display text-xl font-bold tabular-nums text-white sm:text-2xl">
                           {formatBytes(totalRecordingsBytes)}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-[#64748b]">
@@ -894,10 +973,10 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                    <div className="rounded-xl border border-[#222c3a] bg-[#10151d] p-3.5 lg:rounded-md lg:p-4">
                       <div className="text-xs text-[#7c8da3]">Storage Available</div>
-                      <div className="mt-2 flex items-baseline justify-between">
-                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                      <div className="mt-1.5 flex items-baseline justify-between lg:mt-2">
+                        <span className="font-display text-xl font-bold tabular-nums text-white sm:text-2xl">
                           {formatBytes(system.disk.free)}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-[#64748b]">
@@ -909,7 +988,7 @@ export default function App() {
 
                   {/* Active Capture Pipelines */}
                   {activeRecordingStreams.length > 0 && (
-                    <section className="rounded-md border border-[#222c3a] bg-[#10151d]">
+                    <section className="overflow-hidden rounded-xl border border-[#222c3a] bg-[#10151d] lg:rounded-md">
                       <div className="flex items-center justify-between border-b border-[#222c3a] px-4 py-3">
                         <div className="flex items-center gap-2">
                           <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
@@ -925,10 +1004,10 @@ export default function App() {
                         {activeRecordingStreams.map((stream) => (
                           <div
                             key={stream.id}
-                            className="flex flex-wrap items-center justify-between gap-4 px-4 py-3"
+                            className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                           >
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                                 <span className="truncate text-sm font-semibold text-white">
                                   {stream.name}
                                 </span>
@@ -941,15 +1020,15 @@ export default function App() {
                                   </span>
                                 )}
                               </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-[#64748b]">
+                              <div className="mt-0.5 truncate font-mono text-[11px] text-[#64748b]">
                                 {stream.session?.state === 'reconnecting' && stream.session.error
                                   ? stream.session.error
                                   : stream.session?.path}
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-5">
-                              <div className="text-right font-mono text-xs tabular-nums">
+                            <div className="flex items-center justify-between gap-4 sm:justify-end">
+                              <div className="font-mono text-xs tabular-nums sm:text-right">
                                 <div className="text-white">
                                   {formatDuration(stream.session?.duration || 0)}
                                 </div>
@@ -960,11 +1039,11 @@ export default function App() {
                                     : ''}
                                 </div>
                               </div>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex items-center gap-2">
                                 <button
                                   type="button"
                                   onClick={() => openDetail(stream, 'preview')}
-                                  className="rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+                                  className="min-h-[40px] rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:text-white lg:min-h-0 lg:rounded"
                                 >
                                   Monitor
                                 </button>
@@ -972,7 +1051,7 @@ export default function App() {
                                   type="button"
                                   disabled={busyAction === `stop-${stream.id}`}
                                   onClick={() => void handleStopRecord(stream)}
-                                  className="inline-flex items-center gap-1 rounded bg-[#f43f5e] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e11d48]"
+                                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#f43f5e] px-3.5 py-1.5 text-xs font-semibold text-white active:scale-95 hover:bg-[#e11d48] lg:min-h-0 lg:rounded lg:px-2.5"
                                 >
                                   <Square className="h-3 w-3 fill-current" />
                                   Stop
@@ -987,26 +1066,43 @@ export default function App() {
 
                   {/* Source Deck */}
                   <section className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <h2 className="font-display text-sm font-semibold text-white">
-                        Channel Matrix
-                      </h2>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="relative">
-                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-center justify-between">
+                        <h2 className="font-display text-sm font-semibold text-white">
+                          Channel Matrix
+                        </h2>
+                        {streams.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={busyAction === 'probe-all'}
+                            onClick={() => void handleProbeAll()}
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:border-[#00d4b8] hover:text-white disabled:opacity-50 lg:hidden"
+                          >
+                            {busyAction === 'probe-all' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <SearchCheck className="h-3.5 w-3.5" />
+                            )}
+                            Probe All
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="relative flex-1 sm:flex-initial">
+                          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#5c6c82] sm:left-2.5 sm:h-3.5 sm:w-3.5" />
                           <input
                             type="text"
                             value={streamSearch}
                             onChange={(e) => setStreamSearch(e.target.value)}
                             placeholder="Filter channels…"
-                            className="w-48 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#222c3a] bg-[#10151d] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:w-48 sm:rounded sm:py-1.5 sm:pl-8 sm:text-xs"
                           />
                         </div>
                         <StudioSelect
                           value={groupFilter}
                           options={groups}
                           onChange={setGroupFilter}
-                          className="w-36"
+                          className="w-32 shrink-0 sm:w-36"
                           ariaLabel="Filter by group"
                         />
                       </div>
@@ -1036,7 +1132,7 @@ export default function App() {
                         )}
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 lg:gap-4 xl:grid-cols-3">
                         {filteredStreams.map((stream) => {
                           const recActive = isRecordingActiveState(stream.session?.state)
                           const isLive = stream.availability.state === 'live'
@@ -1044,7 +1140,7 @@ export default function App() {
                           return (
                             <div
                               key={stream.id}
-                              className="flex flex-col justify-between rounded-md border border-[#222c3a] bg-[#10151d] p-4 transition-colors hover:border-[#324156]"
+                              className="flex flex-col justify-between rounded-xl border border-[#222c3a] bg-[#10151d] p-4 transition-colors hover:border-[#324156] lg:rounded-md"
                             >
                               <div>
                                 <div className="flex items-start justify-between gap-2">
@@ -1052,7 +1148,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => openDetail(stream, 'preview')}
-                                      className="truncate text-left font-display text-sm font-semibold text-white hover:text-[#00d4b8]"
+                                      className="truncate text-left font-display text-[15px] font-semibold text-white hover:text-[#00d4b8] sm:text-sm"
                                     >
                                       {stream.name}
                                     </button>
@@ -1107,16 +1203,16 @@ export default function App() {
                                 )}
                               </div>
 
-                              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#1c2431] pt-3">
-                                <div className="flex items-center gap-1.5">
+                              <div className="mt-4 flex flex-col gap-2 border-t border-[#1c2431] pt-3 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="grid grid-cols-3 gap-2 sm:flex sm:items-center sm:gap-1.5">
                                   {recActive ? (
                                     <button
                                       type="button"
                                       disabled={busyAction === `stop-${stream.id}`}
                                       onClick={() => void handleStopRecord(stream)}
-                                      className="inline-flex items-center gap-1 rounded bg-[#f43f5e] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e11d48]"
+                                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-[#f43f5e] px-2.5 py-2 text-xs font-semibold text-white active:scale-95 hover:bg-[#e11d48] sm:min-h-0 sm:rounded sm:py-1.5"
                                     >
-                                      <Square className="h-3 w-3 fill-current" />
+                                      <Square className="h-3.5 w-3.5 fill-current sm:h-3 sm:w-3" />
                                       Stop
                                     </button>
                                   ) : (
@@ -1124,9 +1220,9 @@ export default function App() {
                                       type="button"
                                       disabled={busyAction === `rec-${stream.id}`}
                                       onClick={() => void handleStartRecord(stream)}
-                                      className="inline-flex items-center gap-1 rounded border border-[#f43f5e]/45 bg-[#f43f5e]/12 px-2.5 py-1.5 text-xs font-medium text-[#fda4af] hover:bg-[#f43f5e] hover:text-white"
+                                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#f43f5e]/45 bg-[#f43f5e]/12 px-2.5 py-2 text-xs font-medium text-[#fda4af] active:scale-95 hover:bg-[#f43f5e] hover:text-white sm:min-h-0 sm:rounded sm:py-1.5"
                                     >
-                                      <Circle className="h-3 w-3 fill-current" />
+                                      <Circle className="h-3.5 w-3.5 fill-current sm:h-3 sm:w-3" />
                                       Record
                                     </button>
                                   )}
@@ -1134,7 +1230,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => openDetail(stream, 'preview')}
-                                    className="inline-flex items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white"
+                                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-2.5 py-2 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:border-[#00d4b8] hover:text-white sm:min-h-0 sm:rounded sm:py-1.5"
                                   >
                                     <Tv className="h-3.5 w-3.5" />
                                     Watch
@@ -1143,7 +1239,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => openDetail(stream, 'timeshift')}
-                                    className="inline-flex items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white"
+                                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-2.5 py-2 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:border-[#00d4b8] hover:text-white sm:min-h-0 sm:rounded sm:py-1.5"
                                     title="Time-Shift Playback"
                                   >
                                     <History className="h-3.5 w-3.5" />
@@ -1151,19 +1247,20 @@ export default function App() {
                                   </button>
                                 </div>
 
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center justify-end gap-2 sm:gap-1">
                                   <button
                                     type="button"
                                     disabled={busyAction === `probe-${stream.id}`}
                                     onClick={() => void handleProbe(stream)}
                                     title="Check availability"
-                                    className="flex h-7 w-7 items-center justify-center rounded text-[#7c8da3] hover:bg-[#1a2230] hover:text-[#00d4b8]"
+                                    className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#222c3a] bg-[#0c1017] px-3 text-xs text-[#9aa8bc] active:scale-95 hover:bg-[#1a2230] hover:text-[#00d4b8] sm:h-7 sm:w-7 sm:flex-initial sm:border-0 sm:bg-transparent sm:px-0"
                                   >
                                     {busyAction === `probe-${stream.id}` ? (
                                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                     ) : (
                                       <SearchCheck className="h-3.5 w-3.5" />
                                     )}
+                                    <span className="sm:hidden">Probe</span>
                                   </button>
                                   <button
                                     type="button"
@@ -1171,9 +1268,10 @@ export default function App() {
                                       setEditorState({ open: true, editing: stream })
                                     }
                                     title="Edit source"
-                                    className="flex h-7 w-7 items-center justify-center rounded text-[#7c8da3] hover:bg-[#1a2230] hover:text-white"
+                                    className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#222c3a] bg-[#0c1017] px-3 text-xs text-[#9aa8bc] active:scale-95 hover:bg-[#1a2230] hover:text-white sm:h-7 sm:w-7 sm:flex-initial sm:border-0 sm:bg-transparent sm:px-0"
                                   >
                                     <Pencil className="h-3.5 w-3.5" />
+                                    <span className="sm:hidden">Edit</span>
                                   </button>
                                 </div>
                               </div>
@@ -1203,7 +1301,22 @@ export default function App() {
                         className="w-36"
                         ariaLabel="Filter monitors by group"
                       />
-                      <div className="flex rounded border border-[#222c3a] bg-[#10151d] p-0.5 text-xs">
+                      {streams.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={busyAction === 'probe-all'}
+                          onClick={() => void handleProbeAll()}
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:border-[#00d4b8] hover:text-white disabled:opacity-50 lg:hidden"
+                        >
+                          {busyAction === 'probe-all' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <SearchCheck className="h-3.5 w-3.5" />
+                          )}
+                          Probe
+                        </button>
+                      )}
+                      <div className="hidden rounded border border-[#222c3a] bg-[#10151d] p-0.5 text-xs lg:flex">
                         <button
                           type="button"
                           onClick={() => setMonitorCols(2)}
@@ -1231,7 +1344,7 @@ export default function App() {
                   </div>
 
                   {liveMonitorStreams.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-[#263242] bg-[#0e131b] px-6 py-14 text-center">
+                    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#263242] bg-[#0e131b] px-6 py-14 text-center lg:rounded-md">
                       <Tv className="h-7 w-7 text-[#475569]" />
                       <div className="mt-3 font-display text-sm font-semibold text-white">
                         {streams.length === 0
@@ -1248,7 +1361,7 @@ export default function App() {
                           type="button"
                           disabled={busyAction === 'probe-all'}
                           onClick={() => void handleProbeAll()}
-                          className="mt-4 inline-flex items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8] hover:text-white disabled:opacity-50"
+                          className="mt-4 inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-4 py-2 text-xs font-medium text-[#e6edf5] active:scale-95 hover:border-[#00d4b8] hover:text-white disabled:opacity-50 lg:min-h-0 lg:rounded"
                         >
                           {busyAction === 'probe-all' ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1275,11 +1388,11 @@ export default function App() {
                         return (
                           <div
                             key={stream.id}
-                            className="overflow-hidden rounded-md border border-[#222c3a] bg-[#10151d]"
+                            className="overflow-hidden rounded-xl border border-[#222c3a] bg-[#10151d] lg:rounded-md"
                           >
-                            <div className="flex items-center justify-between gap-2 border-b border-[#1d2633] px-3.5 py-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1d2633] px-3.5 py-2.5">
                               <div className="min-w-0">
-                                <div className="truncate font-display text-xs font-semibold text-white">
+                                <div className="truncate font-display text-sm font-semibold text-white sm:text-xs">
                                   {stream.name}
                                 </div>
                                 <div className="text-[11px] text-[#7c8da3]">
@@ -1294,7 +1407,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => void handleStopPreview(stream)}
-                                    className="rounded border border-[#2a3647] bg-[#161d27] px-2 py-1 text-[11px] text-[#cbd5e1] hover:text-[#fda4af]"
+                                    className="min-h-[38px] rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1 text-xs text-[#cbd5e1] active:scale-95 hover:text-[#fda4af] sm:min-h-0 sm:rounded sm:px-2 sm:text-[11px]"
                                   >
                                     Stop Feed
                                   </button>
@@ -1303,7 +1416,7 @@ export default function App() {
                                     type="button"
                                     disabled={busyAction === `preview-${stream.id}`}
                                     onClick={() => void handleStartPreview(stream)}
-                                    className="rounded bg-[#00d4b8] px-2.5 py-1 text-[11px] font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                                    className="min-h-[38px] rounded-lg bg-[#00d4b8] px-3 py-1 text-xs font-semibold text-[#051412] active:scale-95 hover:bg-[#19e6cb] sm:min-h-0 sm:rounded sm:px-2.5 sm:text-[11px]"
                                   >
                                     Start Feed
                                   </button>
@@ -1311,7 +1424,7 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => openDetail(stream, 'timeshift')}
-                                  className="rounded border border-[#2a3647] bg-[#161d27] px-2 py-1 text-[11px] text-[#cbd5e1] hover:text-white"
+                                  className="min-h-[38px] rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1 text-xs text-[#cbd5e1] active:scale-95 hover:text-white sm:min-h-0 sm:rounded sm:px-2 sm:text-[11px]"
                                 >
                                   Time-Shift
                                 </button>
@@ -1342,36 +1455,38 @@ export default function App() {
               {/* ==================== 3. RECORDINGS ==================== */}
               {nav === 'recordings' && (
                 <section className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                  <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+                      <div className="relative flex-1 sm:flex-initial">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#5c6c82] sm:left-2.5 sm:h-3.5 sm:w-3.5" />
                         <input
                           type="text"
                           value={recSearch}
                           onChange={(e) => setRecSearch(e.target.value)}
                           placeholder="Search recordings…"
-                          className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                          className="min-h-[44px] w-full rounded-lg border border-[#222c3a] bg-[#10151d] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:w-56 sm:rounded sm:py-1.5 sm:pl-8 sm:text-xs"
                         />
                       </div>
-                      <input
-                        type="date"
-                        value={recDateFilter}
-                        onChange={(e) => setRecDateFilter(e.target.value)}
-                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1] focus:border-[#00d4b8] focus:outline-none"
-                      />
-                      {recDateFilter && (
-                        <button
-                          type="button"
-                          onClick={() => setRecDateFilter('')}
-                          className="text-xs text-[#7c8da3] hover:text-white"
-                        >
-                          Clear date
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="date"
+                          value={recDateFilter}
+                          onChange={(e) => setRecDateFilter(e.target.value)}
+                          className="min-h-[44px] flex-1 rounded-lg border border-[#222c3a] bg-[#10151d] px-3 py-2 text-sm text-[#cbd5e1] focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:flex-initial sm:rounded sm:px-2.5 sm:py-1.5 sm:text-xs"
+                        />
+                        {recDateFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setRecDateFilter('')}
+                            className="min-h-[44px] px-2 text-xs text-[#7c8da3] hover:text-white sm:min-h-0"
+                          >
+                            Clear date
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs text-[#7c8da3]">
+                    <div className="flex items-center justify-between gap-3 text-xs text-[#7c8da3] sm:justify-end">
                       <span className="font-mono tabular-nums">
                         {filteredRecordings.length} items · {formatBytes(totalRecordingsBytes)}
                       </span>
@@ -1379,7 +1494,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void openPath(settings.recording_dir)}
-                          className="inline-flex items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs text-[#cbd5e1] hover:text-white sm:min-h-0 sm:rounded sm:px-2.5"
                         >
                           <FolderOpen className="h-3.5 w-3.5" />
                           Open Folder
@@ -1388,7 +1503,89 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d]">
+                  {/* Mobile Recording Cards */}
+                  <div className="space-y-3 md:hidden">
+                    {filteredRecordings.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-[#263242] bg-[#0e131b] px-4 py-12 text-center text-xs text-[#7c8da3]">
+                        No recordings found.
+                      </div>
+                    ) : (
+                      filteredRecordings.map((rec) => {
+                        const active = isRecordingActiveState(rec.status)
+                        return (
+                          <div
+                            key={rec.id}
+                            className="rounded-xl border border-[#222c3a] bg-[#10151d] p-4 space-y-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="truncate font-display text-sm font-semibold text-white">
+                                  {rec.stream_name}
+                                </div>
+                                <div className="mt-0.5 font-mono text-xs tabular-nums text-[#7c8da3]">
+                                  {rec.format.toUpperCase()} · {formatBytes(rec.file_size)} ·{' '}
+                                  {formatDateTime(rec.started_at)}
+                                </div>
+                              </div>
+                              <div className="shrink-0 text-xs font-medium">
+                                {active ? (
+                                  rec.status === 'reconnecting' ? (
+                                    <span className="inline-flex items-center gap-1.5 text-[#fbbf24]">
+                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+                                      Retry {rec.progress?.retry_count || 1}/5
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1.5 text-[#fb7185]">
+                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                      {rec.progress
+                                        ? formatDuration(rec.progress.duration)
+                                        : rec.status}
+                                    </span>
+                                  )
+                                ) : rec.status === 'completed' ? (
+                                  <span className="text-[#00d4b8]">Completed</span>
+                                ) : rec.status === 'interrupted' ? (
+                                  <span className="text-[#f59e0b]">Recovered</span>
+                                ) : (
+                                  <span className="text-[#f43f5e] capitalize">{rec.status}</span>
+                                )}
+                              </div>
+                            </div>
+
+                            {rec.error && (
+                              <div className="text-xs text-[#f59e0b]">{rec.error}</div>
+                            )}
+
+                            {!active && (
+                              <div className="flex items-center gap-2 border-t border-[#1c2431] pt-3">
+                                {rec.exists && rec.file_size > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPlayingRec(rec)}
+                                    className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#00d4b8] px-3 text-xs font-semibold text-[#051412] active:scale-95"
+                                  >
+                                    <Play className="h-3.5 w-3.5 fill-current" />
+                                    Play
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => requestDeleteRecording(rec)}
+                                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-3.5 text-xs font-medium text-[#fda4af] active:scale-95"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Delete
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+
+                  {/* Desktop Recordings Table */}
+                  <div className="hidden overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d] md:block">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-[#222c3a] bg-[#0d1219] text-[#7c8da3]">
                         <tr>
@@ -1620,23 +1817,23 @@ export default function App() {
               {/* ==================== 5. STREAM MANAGER ==================== */}
               {nav === 'streams' && (
                 <section className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1 sm:flex-initial">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#5c6c82] sm:left-2.5 sm:h-3.5 sm:w-3.5" />
                         <input
                           type="text"
                           value={streamSearch}
                           onChange={(e) => setStreamSearch(e.target.value)}
                           placeholder="Search streams…"
-                          className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                          className="min-h-[44px] w-full rounded-lg border border-[#222c3a] bg-[#10151d] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:w-56 sm:rounded sm:py-1.5 sm:pl-8 sm:text-xs"
                         />
                       </div>
                       <StudioSelect
                         value={groupFilter}
                         options={groups}
                         onChange={setGroupFilter}
-                        className="w-36"
+                        className="w-32 shrink-0 sm:w-36"
                         ariaLabel="Filter stream manager by group"
                       />
                     </div>
@@ -1645,7 +1842,103 @@ export default function App() {
                     </span>
                   </div>
 
-                  <div className="overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d]">
+                  {/* Mobile Stream Manager Cards */}
+                  <div className="space-y-3 md:hidden">
+                    {filteredStreams.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-[#263242] bg-[#0e131b] px-4 py-12 text-center text-xs text-[#7c8da3]">
+                        No stream sources found.
+                      </div>
+                    ) : (
+                      filteredStreams.map((stream) => {
+                        const recActive = isRecordingActiveState(stream.session?.state)
+                        return (
+                          <div
+                            key={stream.id}
+                            className="rounded-xl border border-[#222c3a] bg-[#10151d] p-4 space-y-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openDetail(stream, 'preview')}
+                                  className="truncate text-left font-display text-sm font-semibold text-white hover:text-[#00d4b8]"
+                                >
+                                  {stream.name}
+                                </button>
+                                <div className="mt-0.5 text-xs text-[#7c8da3]">
+                                  {stream.group_name} · {stream.quality} ·{' '}
+                                  {stream.container.toUpperCase()} ·{' '}
+                                  {stream.monitor ? 'Monitored' : 'Manual'}
+                                  {stream.auto_record ? ' · Auto-Rec' : ''}
+                                </div>
+                              </div>
+                              <div className="shrink-0 text-xs font-medium">
+                                {recActive ? (
+                                  stream.session?.state === 'reconnecting' ? (
+                                    <span className="text-[#fbbf24]">
+                                      Retry {stream.session.retry_count || 1}/5
+                                    </span>
+                                  ) : (
+                                    <span className="text-[#fb7185]">Recording</span>
+                                  )
+                                ) : stream.availability.state === 'live' ? (
+                                  <span className="text-[#00d4b8]">Live</span>
+                                ) : stream.availability.state === 'offline' ? (
+                                  <span className="text-[#64748b]">Offline</span>
+                                ) : (
+                                  <span className="text-[#8b9bb0]">Unknown</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-[#5c6c82]">
+                              {stream.url}
+                            </div>
+                            <div className="grid grid-cols-4 gap-2 border-t border-[#1c2431] pt-3">
+                              {recActive ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStopRecord(stream)}
+                                  className="col-span-2 inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg bg-[#f43f5e] text-xs font-semibold text-white active:scale-95"
+                                >
+                                  <Square className="h-3 w-3 fill-current" />
+                                  Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStartRecord(stream)}
+                                  className="col-span-2 inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg border border-[#f43f5e]/40 bg-[#f43f5e]/10 text-xs font-medium text-[#fda4af] active:scale-95"
+                                >
+                                  <Circle className="h-3 w-3 fill-current" />
+                                  Record
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEditorState({ open: true, editing: stream })}
+                                aria-label="Edit source"
+                                className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-[#2a3647] bg-[#161d27] text-[#cbd5e1] active:scale-95"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={recActive}
+                                onClick={() => requestDeleteStream(stream)}
+                                aria-label="Remove source"
+                                className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-[#2a3647] bg-[#161d27] text-[#fda4af] active:scale-95 disabled:opacity-40"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+
+                  {/* Desktop Stream Manager Table */}
+                  <div className="hidden overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d] md:block">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-[#222c3a] bg-[#0d1219] text-[#7c8da3]">
                         <tr>
@@ -1973,7 +2266,7 @@ export default function App() {
                           onChange={(e) =>
                             setSettingsDraft({ ...settingsDraft, recording_dir: e.target.value })
                           }
-                          className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                         />
                       </div>
 
@@ -1993,7 +2286,7 @@ export default function App() {
                                 max_recordings: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2012,7 +2305,7 @@ export default function App() {
                                 retry_seconds: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2031,7 +2324,7 @@ export default function App() {
                                 monitor_seconds: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2050,7 +2343,7 @@ export default function App() {
                                 segment_minutes: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2069,7 +2362,7 @@ export default function App() {
                                 low_disk_gb: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
                       </div>
@@ -2100,7 +2393,7 @@ export default function App() {
                                 timeshift_buffer_minutes: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2119,7 +2412,7 @@ export default function App() {
                                 timeshift_max_storage_gb: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
 
@@ -2138,7 +2431,7 @@ export default function App() {
                                 timeshift_min_free_gb: e.target.value,
                               })
                             }
-                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                            className="min-h-[44px] w-full rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
                           />
                         </div>
                       </div>
@@ -2170,7 +2463,7 @@ export default function App() {
                         <button
                           type="submit"
                           disabled={busyAction === 'save-settings'}
-                          className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-4 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb] disabled:opacity-60"
+                          className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#00d4b8] px-4 py-2 text-xs font-semibold text-[#051412] active:scale-95 hover:bg-[#19e6cb] disabled:opacity-60 sm:min-h-0 sm:w-auto sm:rounded"
                         >
                           {busyAction === 'save-settings' ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2320,13 +2613,158 @@ export default function App() {
         />
       )}
 
+      {/* Mobile Bottom Tab Bar */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="pb-safe fixed bottom-0 left-0 right-0 z-30 border-t border-[#222c3a] bg-[#0c1017]/95 backdrop-blur-md lg:hidden"
+      >
+        <div className="grid h-[60px] grid-cols-5 items-center">
+          {(
+            [
+              { id: 'overview' as const, label: 'Home', icon: LayoutGrid },
+              {
+                id: 'monitors' as const,
+                label: 'Live',
+                icon: Tv,
+                badge: liveStreams.length > 0 ? liveStreams.length : undefined,
+                badgeTone: 'teal' as const,
+              },
+              {
+                id: 'recordings' as const,
+                label: 'Recs',
+                icon: Disc,
+                badge: activeRecordingStreams.length > 0 ? activeRecordingStreams.length : undefined,
+                badgeTone: 'red' as const,
+              },
+              { id: 'library' as const, label: 'Library', icon: Film },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon
+            const active = nav === tab.id && !mobileMenuOpen
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setNav(tab.id)
+                  setMobileMenuOpen(false)
+                }}
+                className={`relative flex h-full flex-col items-center justify-center gap-1 transition-colors active:scale-95 ${
+                  active ? 'text-[#00d4b8]' : 'text-[#8b9bb0]'
+                }`}
+              >
+                <span className="relative">
+                  <Icon className="h-5 w-5" />
+                  {'badge' in tab && tab.badge !== undefined && (
+                    <span
+                      className={`absolute -right-2.5 -top-1.5 font-mono text-[10px] font-bold tabular-nums ${
+                        tab.badgeTone === 'red' ? 'text-[#f43f5e]' : 'text-[#00d4b8]'
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[10px] font-medium leading-none">{tab.label}</span>
+              </button>
+            )
+          })}
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className={`relative flex h-full flex-col items-center justify-center gap-1 transition-colors active:scale-95 ${
+              mobileMenuOpen || isSecondaryNav ? 'text-[#00d4b8]' : 'text-[#8b9bb0]'
+            }`}
+          >
+            <MoreHorizontal className="h-5 w-5" />
+            <span className="text-[10px] font-medium leading-none">More</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Mobile "More" Bottom Sheet */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-end bg-black/65 backdrop-blur-[2px] lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div
+            className="pb-safe w-full rounded-t-2xl border-t border-[#2a3647] bg-[#0e131b] px-4 pt-2.5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-[#334155]" />
+            <div className="mb-3 flex items-center justify-between px-1">
+              <span className="font-display text-sm font-semibold text-white">Studio Menu</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#8b9bb0] hover:bg-[#1a2230] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              {(
+                [
+                  { id: 'streams' as const, label: 'Stream Manager', icon: Radio, count: streams.length },
+                  { id: 'browser' as const, label: 'Site Browser', icon: Globe },
+                  { id: 'logs' as const, label: 'Activity Log', icon: ScrollText },
+                  { id: 'settings' as const, label: 'Settings', icon: SettingsIcon },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon
+                const active = nav === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setNav(item.id)
+                      setMobileMenuOpen(false)
+                    }}
+                    className={`flex min-h-[60px] items-center justify-between rounded-xl border px-3.5 py-3 text-left transition-colors active:scale-[0.98] ${
+                      active
+                        ? 'border-[#00d4b8]/50 bg-[#14202e] text-white'
+                        : 'border-[#222c3a] bg-[#10151d] text-[#cbd5e1]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className={`h-4 w-4 ${active ? 'text-[#00d4b8]' : 'text-[#7c8da3]'}`} />
+                      <span className="text-xs font-semibold">{item.label}</span>
+                    </span>
+                    {'count' in item && item.count > 0 && (
+                      <span className="font-mono text-xs tabular-nums text-[#7c8da3]">
+                        {item.count}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Compact Device Resource Summary */}
+            <div className="mt-3 mb-4 flex items-center justify-between rounded-xl border border-[#1d2633] bg-[#0a0d13] px-3.5 py-2.5 font-mono text-[11px] tabular-nums text-[#9aa8bc]">
+              <span>CPU {system.cpu.toFixed(0)}%</span>
+              <span>·</span>
+              <span>RAM {system.ram.toFixed(0)}%</span>
+              <span>·</span>
+              <span className={system.disk.low ? 'text-[#f59e0b]' : ''}>
+                Free {formatBytes(system.disk.free)}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Toast Notifications */}
       {toasts.length > 0 && (
-        <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+        <div className="pointer-events-none fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] left-3 right-3 z-50 flex flex-col gap-2 sm:bottom-4 sm:left-auto sm:right-4 sm:max-w-sm">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`pointer-events-auto flex items-center gap-2 rounded-md border px-3.5 py-2.5 text-xs shadow-xl ${
+              className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs shadow-xl sm:rounded-md ${
                 t.kind === 'error'
                   ? 'border-[#f43f5e]/40 bg-[#1a1015] text-[#fda4af]'
                   : t.kind === 'success'

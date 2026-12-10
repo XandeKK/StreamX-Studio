@@ -60,8 +60,9 @@ export function ConfirmModal({
   onCancel,
 }: ConfirmModalProps) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-md rounded-md border border-[#2a3647] bg-[#10151d] shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4">
+      <div className="pb-safe w-full max-w-md rounded-t-2xl border-t border-[#2a3647] bg-[#10151d] shadow-2xl sm:rounded-md sm:border">
+        <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[#334155] sm:hidden" />
         <div className="flex items-center justify-between border-b border-[#222c3a] px-5 py-3.5">
           <div className="flex items-center gap-2">
             {danger && <AlertTriangle className="h-4 w-4 text-[#f43f5e]" />}
@@ -70,18 +71,18 @@ export function ConfirmModal({
           <button
             type="button"
             onClick={onCancel}
-            className="rounded p-1 text-[#7c8da3] hover:bg-[#1a2230] hover:text-white"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#7c8da3] hover:bg-[#1a2230] hover:text-white sm:h-7 sm:w-7 sm:rounded"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
         <div className="px-5 py-4 text-sm leading-relaxed text-[#a8b6c9]">{message}</div>
-        <div className="flex items-center justify-end gap-2 border-t border-[#222c3a] px-5 py-3">
+        <div className="grid grid-cols-2 gap-2 border-t border-[#222c3a] px-5 py-3.5 sm:flex sm:items-center sm:justify-end">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="rounded border border-[#2a3647] bg-[#161d27] px-3.5 py-1.5 text-xs font-medium text-[#cbd5e1] hover:bg-[#1d2633]"
+            className="min-h-[44px] rounded-lg border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:bg-[#1d2633] sm:min-h-0 sm:rounded sm:py-1.5"
           >
             Cancel
           </button>
@@ -89,7 +90,7 @@ export function ConfirmModal({
             type="button"
             disabled={busy}
             onClick={onConfirm}
-            className={`inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors active:scale-95 sm:min-h-0 sm:rounded sm:py-1.5 ${
               danger
                 ? 'bg-[#f43f5e] text-white hover:bg-[#e11d48]'
                 : 'bg-[#00d4b8] text-[#051412] hover:bg-[#19e6cb]'
@@ -200,9 +201,10 @@ export function StreamEditorModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-xl rounded-md border border-[#2a3647] bg-[#10151d] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#222c3a] px-5 py-3.5">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4">
+      <div className="pb-safe flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border-t border-[#2a3647] bg-[#10151d] shadow-2xl sm:rounded-md sm:border">
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-[#334155] sm:hidden" />
+        <div className="flex shrink-0 items-center justify-between border-b border-[#222c3a] px-5 py-3.5">
           <div>
             <h3 className="font-display text-base font-semibold text-white">
               {initial ? 'Edit Stream Source' : 'Add Stream Source'}
@@ -214,29 +216,29 @@ export function StreamEditorModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1.5 text-[#7c8da3] hover:bg-[#1a2230] hover:text-white"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#7c8da3] hover:bg-[#1a2230] hover:text-white sm:h-8 sm:w-8 sm:rounded"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 px-5 py-4">
+        <form onSubmit={handleSubmit} className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">Stream URL</label>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 type="url"
                 required
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://stripchat.com/channel or https://.../playlist.m3u8"
-                className="flex-1 rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white placeholder-[#546378] focus:border-[#00d4b8] focus:outline-none"
+                className="min-h-[44px] flex-1 rounded-lg border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-sm text-white placeholder-[#546378] focus:border-[#00d4b8] focus:outline-none sm:min-h-0 sm:rounded sm:text-xs"
               />
               <button
                 type="button"
                 disabled={probing}
                 onClick={handleProbe}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-3 py-2 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8] hover:text-[#00d4b8] disabled:opacity-60"
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs font-medium text-[#e6edf5] active:scale-95 hover:border-[#00d4b8] hover:text-[#00d4b8] disabled:opacity-60 sm:min-h-0 sm:rounded sm:px-3"
               >
                 {probing ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -364,18 +366,18 @@ export function StreamEditorModal({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 border-t border-[#222c3a] pt-3">
+          <div className="grid grid-cols-2 gap-2 border-t border-[#222c3a] pt-3.5 sm:flex sm:items-center sm:justify-end">
             <button
               type="button"
               onClick={onClose}
-              className="rounded border border-[#2a3647] bg-[#161d27] px-4 py-2 text-xs font-medium text-[#cbd5e1] hover:bg-[#1e2736]"
+              className="min-h-[44px] rounded-lg border border-[#2a3647] bg-[#161d27] px-4 py-2 text-xs font-medium text-[#cbd5e1] active:scale-95 hover:bg-[#1e2736] sm:min-h-0 sm:rounded"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-4 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb] disabled:opacity-60"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-[#00d4b8] px-4 py-2 text-xs font-semibold text-[#051412] active:scale-95 hover:bg-[#19e6cb] disabled:opacity-60 sm:min-h-0 sm:rounded"
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {initial ? 'Save Changes' : 'Add Source'}
@@ -450,28 +452,38 @@ export function StreamDetailModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-md border border-[#2a3647] bg-[#10151d] shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="pb-safe flex max-h-[94dvh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border-t border-[#2a3647] bg-[#10151d] shadow-2xl sm:max-h-[92vh] sm:rounded-md sm:border">
+        <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-[#334155] sm:hidden" />
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-[#222c3a] px-5 py-3.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <h3 className="truncate font-display text-base font-bold text-white">
-                {stream.name}
-              </h3>
-              <span className="text-xs text-[#7c8da3]">
-                {stream.group_name} · {stream.quality} · {stream.container.toUpperCase()}
-              </span>
+        <div className="flex flex-col gap-2.5 border-b border-[#222c3a] px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:px-5 sm:py-3.5">
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <h3 className="truncate font-display text-base font-bold text-white">
+                  {stream.name}
+                </h3>
+                <span className="text-xs text-[#7c8da3]">
+                  {stream.group_name} · {stream.quality} · {stream.container.toUpperCase()}
+                </span>
+              </div>
+              <p className="mt-0.5 truncate font-mono text-[11px] text-[#64748b]">{stream.url}</p>
             </div>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-[#64748b]">{stream.url}</p>
+            <button
+              type="button"
+              onClick={handleClose}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#7c8da3] hover:bg-[#1a2230] hover:text-white sm:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <div className="flex rounded border border-[#222c3a] bg-[#0b0f15] p-0.5">
+            <div className="grid flex-1 grid-cols-2 rounded-lg border border-[#222c3a] bg-[#0b0f15] p-0.5 sm:flex sm:flex-initial sm:rounded">
               <button
                 type="button"
                 onClick={switchToPreview}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 sm:rounded ${
                   mode === 'preview'
                     ? 'bg-[#1c2635] text-[#00d4b8]'
                     : 'text-[#8b9bb0] hover:text-white'
@@ -483,7 +495,7 @@ export function StreamDetailModal({
               <button
                 type="button"
                 onClick={switchToTimeShift}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 sm:rounded ${
                   mode === 'timeshift'
                     ? 'bg-[#1c2635] text-[#00d4b8]'
                     : 'text-[#8b9bb0] hover:text-white'
@@ -497,7 +509,7 @@ export function StreamDetailModal({
             <button
               type="button"
               onClick={handleClose}
-              className="rounded p-1.5 text-[#7c8da3] hover:bg-[#1a2230] hover:text-white"
+              className="hidden rounded p-1.5 text-[#7c8da3] hover:bg-[#1a2230] hover:text-white sm:inline-flex"
             >
               <X className="h-4 w-4" />
             </button>
@@ -505,7 +517,7 @@ export function StreamDetailModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
           {mode === 'preview' ? (
             <div className="space-y-2.5">
               <VideoPreview
@@ -662,13 +674,13 @@ export function StreamDetailModal({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex w-full items-center gap-2 sm:w-auto">
               {isRecording ? (
                 <button
                   type="button"
                   disabled={busyAction === `stop-${stream.id}`}
                   onClick={() => onStopRecord(stream)}
-                  className="inline-flex items-center gap-1.5 rounded bg-[#f43f5e] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#e11d48] disabled:opacity-60"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#f43f5e] px-3.5 py-2 text-xs font-semibold text-white active:scale-95 hover:bg-[#e11d48] disabled:opacity-60 sm:min-h-0 sm:w-auto sm:rounded"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   Stop Recording
@@ -678,7 +690,7 @@ export function StreamDetailModal({
                   type="button"
                   disabled={busyAction === `rec-${stream.id}`}
                   onClick={() => onStartRecord(stream)}
-                  className="inline-flex items-center gap-1.5 rounded bg-[#f43f5e] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#e11d48] disabled:opacity-60"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#f43f5e] px-3.5 py-2 text-xs font-semibold text-white active:scale-95 hover:bg-[#e11d48] disabled:opacity-60 sm:min-h-0 sm:w-auto sm:rounded"
                 >
                   <Circle className="h-3.5 w-3.5 fill-current" />
                   Start Recording
@@ -838,9 +850,10 @@ export function RecordingPlayerModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="w-full max-w-4xl overflow-hidden rounded-md border border-[#2a3647] bg-[#10151d] shadow-2xl">
-        <div className="flex items-center justify-between gap-3 border-b border-[#222c3a] px-5 py-3.5">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="pb-safe w-full max-w-4xl overflow-hidden rounded-t-2xl border-t border-[#2a3647] bg-[#10151d] shadow-2xl sm:rounded-md sm:border">
+        <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[#334155] sm:hidden" />
+        <div className="flex items-center justify-between gap-3 border-b border-[#222c3a] px-4 py-3 sm:px-5 sm:py-3.5">
           <div className="min-w-0">
             <h3 className="truncate font-display text-base font-semibold text-white">
               {recording.stream_name}

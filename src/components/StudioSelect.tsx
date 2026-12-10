@@ -49,7 +49,10 @@ export function StudioSelect({
     }
   }, [open])
 
-  const pad = size === 'md' ? 'px-3 py-2 text-sm' : 'px-2.5 py-1.5 text-xs'
+  const pad =
+    size === 'md'
+      ? 'min-h-[44px] sm:min-h-0 px-3 py-2 text-sm rounded-lg sm:rounded'
+      : 'min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 py-2 sm:py-1.5 text-sm sm:text-xs rounded-lg sm:rounded'
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>
@@ -58,11 +61,11 @@ export function StudioSelect({
         aria-label={ariaLabel}
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className={`flex w-full items-center justify-between gap-2 rounded border border-[#263242] bg-[#0b0f15] text-left text-[#e6edf5] transition-colors hover:border-[#36465c] focus:border-[#00d4b8] focus:outline-none ${pad}`}
+        className={`flex w-full items-center justify-between gap-2 border border-[#263242] bg-[#0b0f15] text-left text-[#e6edf5] transition-colors hover:border-[#36465c] focus:border-[#00d4b8] focus:outline-none ${pad}`}
       >
         <span className="truncate">{current?.label ?? value}</span>
         <ChevronDown
-          className={`h-3.5 w-3.5 shrink-0 text-[#7c8da3] transition-transform ${
+          className={`h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0 text-[#7c8da3] transition-transform ${
             open ? 'rotate-180 text-[#00d4b8]' : ''
           }`}
         />
@@ -71,7 +74,7 @@ export function StudioSelect({
       {open && (
         <div
           role="listbox"
-          className="absolute left-0 right-0 z-50 mt-1 max-h-60 min-w-[140px] overflow-y-auto rounded-md border border-[#2a3647] bg-[#0d1219] py-1 shadow-2xl"
+          className="absolute left-0 right-0 z-50 mt-1 max-h-64 min-w-[140px] overflow-y-auto rounded-lg border border-[#2a3647] bg-[#0d1219] py-1 shadow-2xl sm:rounded-md"
         >
           {normalized.map((opt) => {
             const selected = opt.value === value
@@ -85,14 +88,14 @@ export function StudioSelect({
                   onChange(opt.value)
                   setOpen(false)
                 }}
-                className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                className={`flex min-h-[42px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm transition-colors sm:min-h-0 sm:py-1.5 sm:text-xs ${
                   selected
                     ? 'bg-[#162230] font-medium text-[#00d4b8]'
                     : 'text-[#cbd5e1] hover:bg-[#161e2b] hover:text-white'
                 }`}
               >
                 <span className="truncate">{opt.label}</span>
-                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#00d4b8]" />}
+                {selected && <Check className="h-4 w-4 shrink-0 text-[#00d4b8] sm:h-3.5 sm:w-3.5" />}
               </button>
             )
           })}
