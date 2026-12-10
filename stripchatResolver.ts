@@ -110,6 +110,16 @@ function resolveRelativeUri(baseUrl: string, target: string): string {
   }
 }
 
+function isLlHlsPartTag(line: string): boolean {
+  return (
+    line.startsWith('#EXT-X-PART:') ||
+    line.startsWith('#EXT-X-PART-INF:') ||
+    line.startsWith('#EXT-X-PRELOAD-HINT:') ||
+    line.startsWith('#EXT-X-SERVER-CONTROL:') ||
+    line.startsWith('#EXT-X-RENDITION-REPORT:')
+  )
+}
+
 export function decryptMouflonPlaylist(playlistText: string, playlistUrl: string, mode?: 'v1' | 'v2'): string {
   const effectiveMode = mode || (playlistText.includes('#EXT-X-MOUFLON:URI:') ? 'v2' : 'v1')
   const lines = playlistText.split(/\r?\n/)
@@ -122,6 +132,10 @@ export function decryptMouflonPlaylist(playlistText: string, playlistUrl: string
     let i = 0
     while (i < lines.length) {
       const line = lines[i]
+      if (isLlHlsPartTag(line)) {
+        i++
+        continue
+      }
       if (line.startsWith('#EXT-X-MOUFLON:URI:')) {
         const mouflonUri = line.slice('#EXT-X-MOUFLON:URI:'.length).trim()
         const match = mouflonUri.match(/_([A-Za-z0-9+/=]{10,})/)
@@ -152,6 +166,10 @@ export function decryptMouflonPlaylist(playlistText: string, playlistUrl: string
     let i = 0
     while (i < lines.length) {
       const line = lines[i]
+      if (isLlHlsPartTag(line)) {
+        i++
+        continue
+      }
       if (line.startsWith('#EXT-X-MOUFLON:FILE:')) {
         const enc = line.slice('#EXT-X-MOUFLON:FILE:'.length).trim()
         const real = decodeMouflonV1(enc, keyV1)

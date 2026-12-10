@@ -55,7 +55,7 @@ export function VideoPreview({
     if (!video) return
     video.muted = muted
     video.volume = muted ? 0 : volume
-  }, [muted, volume])
+  }, [muted, volume, reloadNonce])
 
   useEffect(() => {
     const video = videoRef.current
@@ -69,11 +69,26 @@ export function VideoPreview({
 
     let hls: Hls | null = null
     let disposed = false
+    let networkRetries = 0
+    let lastTime = -1
+    let stalledTicks = 0
+    let remountTimer: number | null = null
+
+    const scheduleCleanRemount = () => {
+      if (disposed || remountTimer !== null) return
+      remountTimer = window.setTimeout(() => {
+        if (!disposed) {
+          setReloadNonce((n) => n + 1)
+        }
+      }, 450)
+    }
 
     const handlePlaying = () => {
       if (!disposed) {
         setLoading(false)
         setPlayerError(null)
+        networkRetries = 0
+        stalledTicks = 0
       }
     }
 
@@ -82,9 +97,13 @@ export function VideoPreview({
 
     if (Hls.isSupported()) {
       hls = new Hls({
-        lowLatencyMode: true,
-        liveSyncDurationCount: 3,
-        maxBufferLength: 16,
+        lowLatencyMode: false,
+        liveSyncDurationCount: 4,
+        liveMaxLatencyDurationCount: 10,
+        maxBufferLength: 12,
+        maxMaxBufferLength: 24,
+        backBufferLength: 10,
+        maxBufferSize: 30 * 1000 * 1000,
         enableWorker: true,
       })
       hls.loadSource(resolvedSrc)
@@ -96,10 +115,13 @@ export function VideoPreview({
       })
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (!data.fatal || disposed) return
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+          networkRetries += 1
           hls?.startLoad()
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls?.recoverMediaError()
+          // On Linux WebKitGTK, repeated in-place recoverMediaError() spawns stale GStreamer
+          // avdec_aac pipelines and triggers sticky-event deadlocks. Cleanly remount instead.
+          scheduleCleanRemount()
         } else {
           setLoading(false)
           setPlayerError('Live preview stream interrupted.')
@@ -113,8 +135,27 @@ export function VideoPreview({
       setPlayerError('HLS playback is not supported in this WebView.')
     }
 
+    // Watchdog: if GStreamer audio/video pad freezes without advancing currentTime for ~9s,
+    // cleanly recreate the <video> element and MSE pipeline so playback never stays stuck.
+    const watchdog = window.setInterval(() => {
+      if (disposed || !video || video.paused) return
+      const now = video.currentTime || 0
+      if (now > 0 && Math.abs(now - lastTime) < 0.05) {
+        stalledTicks += 1
+        if (stalledTicks >= 3) {
+          stalledTicks = 0
+          scheduleCleanRemount()
+        }
+      } else {
+        lastTime = now
+        stalledTicks = 0
+      }
+    }, 3000)
+
     return () => {
       disposed = true
+      if (remountTimer !== null) window.clearTimeout(remountTimer)
+      window.clearInterval(watchdog)
       video.removeEventListener('playing', handlePlaying)
       video.removeEventListener('loadeddata', handlePlaying)
       if (hls) {
@@ -157,6 +198,7 @@ export function VideoPreview({
     >
       {!blockedByGstreamer && (
         <video
+          key={reloadNonce}
           ref={videoRef}
           playsInline
           autoPlay

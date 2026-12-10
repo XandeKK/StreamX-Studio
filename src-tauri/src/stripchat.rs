@@ -178,6 +178,14 @@ fn resolve_relative_uri(base_url: &str, target: &str) -> String {
     t.to_string()
 }
 
+fn is_ll_hls_part_tag(line: &str) -> bool {
+    line.starts_with("#EXT-X-PART:")
+        || line.starts_with("#EXT-X-PART-INF:")
+        || line.starts_with("#EXT-X-PRELOAD-HINT:")
+        || line.starts_with("#EXT-X-SERVER-CONTROL:")
+        || line.starts_with("#EXT-X-RENDITION-REPORT:")
+}
+
 pub fn decrypt_mouflon_playlist(playlist_text: &str, playlist_url: &str, mode: Option<&str>) -> String {
     let effective_mode = match mode {
         Some("v1") => "v1",
@@ -201,6 +209,10 @@ pub fn decrypt_mouflon_playlist(playlist_text: &str, playlist_url: &str, mode: O
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i];
+            if is_ll_hls_part_tag(line) {
+                i += 1;
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("#EXT-X-MOUFLON:URI:") {
                 let mouflon_uri = rest.trim();
                 if let Some(cap) = MOUFLON_TOKEN_RE.captures(mouflon_uri) {
@@ -233,6 +245,10 @@ pub fn decrypt_mouflon_playlist(playlist_text: &str, playlist_url: &str, mode: O
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i];
+            if is_ll_hls_part_tag(line) {
+                i += 1;
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("#EXT-X-MOUFLON:FILE:") {
                 let real = decode_mouflon_v1(rest.trim(), key_v1);
                 out.push("#DECRYPTED".to_string());

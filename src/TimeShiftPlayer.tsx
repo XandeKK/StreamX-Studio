@@ -74,6 +74,8 @@ export function TimeShiftPlayer({
   const [loading, setLoading] = useState(true)
   const [playerError, setPlayerError] = useState<string | null>(null)
   const [forceEmbedded, setForceEmbedded] = useState(false)
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const resumeTimeRef = useRef<number | null>(null)
 
   const resolvedSrc = mediaUrl(session.url)
   const isReady = session.state === 'playing' && Boolean(resolvedSrc)
@@ -84,13 +86,13 @@ export function TimeShiftPlayer({
     if (!video) return
     video.muted = muted
     video.volume = muted ? 0 : volume
-  }, [muted, volume])
+  }, [muted, volume, reloadNonce])
 
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
     video.playbackRate = rate
-  }, [rate])
+  }, [rate, reloadNonce])
 
   useEffect(() => {
     const video = videoRef.current
@@ -104,6 +106,18 @@ export function TimeShiftPlayer({
 
     let hls: Hls | null = null
     let disposed = false
+    let networkRetries = 0
+    let lastTime = -1
+    let stalledTicks = 0
+    let remountTimer: number | null = null
+
+    const scheduleCleanRemount = () => {
+      if (disposed || remountTimer !== null) return
+      resumeTimeRef.current = video.currentTime > 0 ? video.currentTime : null
+      remountTimer = window.setTimeout(() => {
+        if (!disposed) setReloadNonce((n) => n + 1)
+      }, 450)
+    }
 
     const syncRange = () => {
       if (disposed || !video) return
@@ -122,6 +136,8 @@ export function TimeShiftPlayer({
         setLoading(false)
         setPlayerError(null)
         setPlaying(true)
+        networkRetries = 0
+        stalledTicks = 0
       }
     }
 
@@ -137,21 +153,30 @@ export function TimeShiftPlayer({
     if (Hls.isSupported()) {
       hls = new Hls({
         lowLatencyMode: false,
-        maxBufferLength: 60,
-        backBufferLength: Math.max(300, session.buffer_minutes * 60),
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 60,
+        maxBufferSize: 60 * 1000 * 1000,
         enableWorker: true,
       })
       hls.loadSource(resolvedSrc)
       hls.attachMedia(video)
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (!disposed) video.play().catch(() => undefined)
+        if (!disposed) {
+          if (resumeTimeRef.current !== null) {
+            video.currentTime = resumeTimeRef.current
+            resumeTimeRef.current = null
+          }
+          video.play().catch(() => undefined)
+        }
       })
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (!data.fatal || disposed) return
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+          networkRetries += 1
           hls?.startLoad()
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls?.recoverMediaError()
+          scheduleCleanRemount()
         } else {
           setLoading(false)
           setPlayerError('Time-shift buffer playback interrupted.')
@@ -165,10 +190,25 @@ export function TimeShiftPlayer({
       setPlayerError('HLS playback is not supported in this browser.')
     }
 
-    const timer = window.setInterval(syncRange, 1000)
+    const timer = window.setInterval(() => {
+      syncRange()
+      if (disposed || !video || video.paused) return
+      const now = video.currentTime || 0
+      if (now > 0 && Math.abs(now - lastTime) < 0.05) {
+        stalledTicks += 1
+        if (stalledTicks >= 10) {
+          stalledTicks = 0
+          scheduleCleanRemount()
+        }
+      } else {
+        lastTime = now
+        stalledTicks = 0
+      }
+    }, 1000)
 
     return () => {
       disposed = true
+      if (remountTimer !== null) window.clearTimeout(remountTimer)
       window.clearInterval(timer)
       video.removeEventListener('playing', handlePlaying)
       video.removeEventListener('pause', handlePause)
@@ -178,7 +218,7 @@ export function TimeShiftPlayer({
       video.removeAttribute('src')
       video.load()
     }
-  }, [isReady, resolvedSrc, session.buffer_minutes, session.state, blockedByGstreamer])
+  }, [isReady, resolvedSrc, session.buffer_minutes, session.state, blockedByGstreamer, reloadNonce])
 
   const seekBy = (delta: number) => {
     const video = videoRef.current
@@ -234,6 +274,7 @@ export function TimeShiftPlayer({
       <div className="relative aspect-video w-full bg-black">
         {!blockedByGstreamer && (
           <video
+            key={reloadNonce}
             ref={videoRef}
             playsInline
             autoPlay
