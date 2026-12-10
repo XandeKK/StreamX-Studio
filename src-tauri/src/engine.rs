@@ -862,9 +862,9 @@ impl StudioEngine {
             tokio::spawn(async move {
                 let mut transitioned = false;
                 let res = run_native_hls_recording(
-                    &engine.inner.http,
-                    &initial_input,
-                    &output_path,
+                    engine.inner.http.clone(),
+                    initial_input,
+                    output_path,
                     &mut stop_rx,
                     |bytes| {
                         if !transitioned && bytes > 0 {
@@ -1553,12 +1553,12 @@ impl StudioEngine {
         if use_native_hls {
             tokio::spawn(async move {
                 let res = run_native_hls_timeshift(
-                    &engine.inner.http,
-                    &input_url,
-                    &dir_clone,
-                    buffer_minutes,
+                    engine.inner.http.clone(),
+                    input_url,
+                    dir_clone,
+                    (buffer_minutes * 60) as f64,
                     max_storage_bytes,
-                    &mut stop_rx,
+                    stop_rx,
                     || {
                         let mut changed = false;
                         if let Some(ts) = engine.inner.active_timeshifts.lock().unwrap().get_mut(&sid)
