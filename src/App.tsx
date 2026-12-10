@@ -218,6 +218,7 @@ export default function App() {
                 ? {
                     ...rec,
                     status: session.state,
+                    error: session.error,
                     file_size: session.file_size,
                     progress: session,
                   }
@@ -287,6 +288,17 @@ export default function App() {
       )
     })
   }, [streams, streamSearch, groupFilter])
+
+  const liveMonitorStreams = useMemo(
+    () =>
+      filteredStreams.filter(
+        (s) =>
+          s.availability.state === 'live' ||
+          isRecordingActiveState(s.session?.state) ||
+          Boolean(s.preview && (s.preview.state === 'playing' || s.preview.state === 'starting'))
+      ),
+    [filteredStreams]
+  )
 
   const filteredRecordings = useMemo(() => {
     const q = recSearch.trim().toLowerCase()
@@ -535,7 +547,7 @@ export default function App() {
       label: 'Operations',
       items: [
         { id: 'overview', label: 'Control Room', icon: LayoutGrid },
-        { id: 'monitors', label: 'Live Monitors', icon: Tv, count: activePreviews.length },
+        { id: 'monitors', label: 'Live Monitors', icon: Tv, count: liveStreams.length },
         { id: 'streams', label: 'Stream Manager', icon: Radio, count: streams.length },
       ],
     },
@@ -923,9 +935,16 @@ export default function App() {
                                 <span className="text-xs text-[#7c8da3]">
                                   {stream.group_name} · {stream.container.toUpperCase()}
                                 </span>
+                                {stream.session?.state === 'reconnecting' && (
+                                  <span className="font-mono text-[11px] font-medium text-[#fbbf24]">
+                                    Reconnecting ({stream.session.retry_count || 1}/5)
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 font-mono text-[11px] text-[#64748b]">
-                                {stream.session?.path}
+                                {stream.session?.state === 'reconnecting' && stream.session.error
+                                  ? stream.session.error
+                                  : stream.session?.path}
                               </div>
                             </div>
 
@@ -1046,10 +1065,17 @@ export default function App() {
 
                                   <div className="flex shrink-0 items-center gap-1.5 text-xs font-medium">
                                     {recActive ? (
-                                      <span className="inline-flex items-center gap-1.5 text-[#fb7185]">
-                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
-                                        REC
-                                      </span>
+                                      stream.session?.state === 'reconnecting' ? (
+                                        <span className="inline-flex items-center gap-1.5 font-mono text-[#fbbf24]">
+                                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+                                          Retry {stream.session.retry_count || 1}/5
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1.5 text-[#fb7185]">
+                                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                          REC
+                                        </span>
+                                      )
                                     ) : isLive ? (
                                       <span className="inline-flex items-center gap-1.5 text-[#00d4b8]">
                                         <span className="h-2 w-2 rounded-full bg-[#00d4b8]" />
@@ -1165,8 +1191,9 @@ export default function App() {
                 <section className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="text-xs text-[#8b9bb0]">
-                      {activePreviews.length} active monitor{activePreviews.length === 1 ? '' : 's'}{' '}
-                      · Previews run independently of FFmpeg recordings
+                      <span className="font-medium text-[#00d4b8]">{liveMonitorStreams.length} live</span>{' '}
+                      · {activePreviews.length} active monitor{activePreviews.length === 1 ? '' : 's'}{' '}
+                      · Showing only channels currently live
                     </div>
                     <div className="flex items-center gap-2">
                       <StudioSelect
@@ -1203,9 +1230,34 @@ export default function App() {
                     </div>
                   </div>
 
-                  {filteredStreams.length === 0 ? (
-                    <div className="rounded-md border border-dashed border-[#263242] bg-[#0e131b] py-14 text-center text-xs text-[#7c8da3]">
-                      No channels configured. Add a stream source to monitor it here.
+                  {liveMonitorStreams.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-[#263242] bg-[#0e131b] px-6 py-14 text-center">
+                      <Tv className="h-7 w-7 text-[#475569]" />
+                      <div className="mt-3 font-display text-sm font-semibold text-white">
+                        {streams.length === 0
+                          ? 'No channels configured'
+                          : 'No channels are live right now'}
+                      </div>
+                      <p className="mt-1 max-w-md text-xs text-[#7c8da3]">
+                        {streams.length === 0
+                          ? 'Add a stream source to monitor live channels here.'
+                          : 'Live Monitors only shows channels currently broadcasting. Run Probe All to refresh availability.'}
+                      </p>
+                      {streams.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={busyAction === 'probe-all'}
+                          onClick={() => void handleProbeAll()}
+                          className="mt-4 inline-flex items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8] hover:text-white disabled:opacity-50"
+                        >
+                          {busyAction === 'probe-all' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <SearchCheck className="h-3.5 w-3.5" />
+                          )}
+                          Probe All Channels
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div
@@ -1213,7 +1265,7 @@ export default function App() {
                         monitorCols === 3 ? 'md:grid-cols-2 xl:grid-cols-3' : 'lg:grid-cols-2'
                       }`}
                     >
-                      {filteredStreams.map((stream) => {
+                      {liveMonitorStreams.map((stream) => {
                         const previewActive = Boolean(
                           stream.preview &&
                             (stream.preview.state === 'playing' ||
@@ -1373,13 +1425,20 @@ export default function App() {
                                 </td>
                                 <td className="px-4 py-3">
                                   {active ? (
-                                    <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185] capitalize">
-                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
-                                      {rec.status}
-                                      {rec.progress
-                                        ? ` · ${formatDuration(rec.progress.duration)}`
-                                        : ''}
-                                    </span>
+                                    rec.status === 'reconnecting' ? (
+                                      <span className="inline-flex items-center gap-1.5 font-medium text-[#fbbf24]">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+                                        Reconnecting ({rec.progress?.retry_count || 1}/5)
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185] capitalize">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                        {rec.status}
+                                        {rec.progress
+                                          ? ` · ${formatDuration(rec.progress.duration)}`
+                                          : ''}
+                                      </span>
+                                    )
                                   ) : rec.status === 'completed' ? (
                                     <span className="text-[#00d4b8]">Completed</span>
                                   ) : rec.status === 'interrupted' ? (
@@ -1632,10 +1691,17 @@ export default function App() {
                                 </td>
                                 <td className="px-4 py-3">
                                   {recActive ? (
-                                    <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185]">
-                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
-                                      Recording
-                                    </span>
+                                    stream.session?.state === 'reconnecting' ? (
+                                      <span className="inline-flex items-center gap-1.5 font-medium text-[#fbbf24]">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+                                        Reconnecting ({stream.session.retry_count || 1}/5)
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185]">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                        Recording
+                                      </span>
+                                    )
                                   ) : stream.availability.state === 'live' ? (
                                     <span className="text-[#00d4b8]">Live</span>
                                   ) : stream.availability.state === 'offline' ? (

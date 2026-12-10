@@ -605,10 +605,19 @@ export function StreamDetailModal({
                 <div className="text-[11px] text-[#7c8da3]">Recording Pipeline</div>
                 <div className="mt-0.5 flex items-center gap-2 text-sm font-semibold text-white">
                   {isRecording ? (
-                    <>
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
-                      <span className="capitalize">{stream.session?.state}</span>
-                    </>
+                    stream.session?.state === 'reconnecting' ? (
+                      <>
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f59e0b]" />
+                        <span className="text-[#fbbf24]">
+                          Reconnecting ({stream.session.retry_count || 1}/5)
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                        <span className="capitalize">{stream.session?.state}</span>
+                      </>
+                    )
                   ) : (
                     <>
                       <span className="h-2 w-2 rounded-full bg-[#475569]" />

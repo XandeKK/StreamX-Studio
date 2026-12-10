@@ -857,37 +857,164 @@ impl StudioEngine {
         let stream_clone = stream.clone();
         let rec_id = rec_row.id;
         let retry_secs = settings.retry_seconds_u64();
+        let rec_dir_clone = rec_dir.clone();
+        let base_name_clone = base_name.clone();
+        let initial_started_at = stamp.clone();
+        const MAX_RECORDING_RETRIES: u32 = 5;
 
         if use_native_hls {
             tokio::spawn(async move {
-                let mut transitioned = false;
-                let res = run_native_hls_recording(
-                    engine.inner.http.clone(),
-                    initial_input,
-                    output_path,
-                    &mut stop_rx,
-                    |bytes| {
-                        if !transitioned && bytes > 0 {
-                            transitioned = true;
-                            let mut snap_to_emit = None;
-                            {
-                                let mut recs = engine.inner.active_recordings.lock().unwrap();
-                                if let Some(r) = recs.get_mut(&rec_id) {
-                                    r.state = "recording".to_string();
-                                    engine
-                                        .inner
-                                        .db
-                                        .update_recording_status(rec_id, "recording", None, None);
-                                    snap_to_emit = Some(Self::recording_snapshot(r));
+                let mut active_input = initial_input;
+                let mut consecutive_retries: u32 = 0;
+                let mut last_error: Option<String> = None;
+                let mut requested_stop = false;
+
+                loop {
+                    let bytes_before = file_size_safe(&output_str);
+                    let attempt_started = Instant::now();
+                    let mut transitioned = false;
+
+                    let res = run_native_hls_recording(
+                        engine.inner.http.clone(),
+                        active_input.clone(),
+                        output_path.clone(),
+                        &mut stop_rx,
+                        |bytes| {
+                            if !transitioned && bytes > bytes_before {
+                                transitioned = true;
+                                let mut snap_to_emit = None;
+                                {
+                                    let mut recs = engine.inner.active_recordings.lock().unwrap();
+                                    if let Some(r) = recs.get_mut(&rec_id) {
+                                        r.state = "recording".to_string();
+                                        r.error = None;
+                                        engine.inner.db.update_recording_status(
+                                            rec_id,
+                                            "recording",
+                                            None,
+                                            None,
+                                        );
+                                        snap_to_emit = Some(Self::recording_snapshot(r));
+                                    }
+                                }
+                                if let Some(s) = snap_to_emit {
+                                    engine.emit_event("streamx://recording", &s);
                                 }
                             }
-                            if let Some(s) = snap_to_emit {
-                                engine.emit_event("streamx://recording", &s);
+                        },
+                    )
+                    .await;
+
+                    let is_stopping = requested_stop || {
+                        let recs = engine.inner.active_recordings.lock().unwrap();
+                        recs.get(&rec_id).map(|r| r.stopping).unwrap_or(true)
+                    };
+                    if is_stopping {
+                        break;
+                    }
+
+                    // If we captured new media for a sustained period, reset consecutive retries
+                    let bytes_after = file_size_safe(&output_str);
+                    if bytes_after > bytes_before.saturating_add(65_536)
+                        && attempt_started.elapsed() >= Duration::from_secs(15)
+                    {
+                        consecutive_retries = 0;
+                    }
+
+                    if let Err(err) = res {
+                        last_error = Some(err);
+                    } else {
+                        last_error = Some("Stream feed paused or ended; verifying broadcast…".to_string());
+                    }
+
+                    // Try up to 5 times to verify whether the stream is still live before finalizing
+                    let mut reconnected = false;
+                    while consecutive_retries < MAX_RECORDING_RETRIES {
+                        consecutive_retries += 1;
+                        let status_msg = format!(
+                            "Stream interrupted; verifying broadcast (attempt {consecutive_retries}/{MAX_RECORDING_RETRIES})…"
+                        );
+                        {
+                            let mut recs = engine.inner.active_recordings.lock().unwrap();
+                            if let Some(r) = recs.get_mut(&rec_id) {
+                                if r.stopping {
+                                    requested_stop = true;
+                                    break;
+                                }
+                                r.retry_count = consecutive_retries;
+                                r.state = "reconnecting".to_string();
+                                r.error = Some(status_msg.clone());
+                                let snap = Self::recording_snapshot(r);
+                                drop(recs);
+                                engine.inner.db.update_recording_status(
+                                    rec_id,
+                                    "reconnecting",
+                                    None,
+                                    Some(&status_msg),
+                                );
+                                engine.emit_event("streamx://recording", &snap);
+                            } else {
+                                requested_stop = true;
+                                break;
                             }
                         }
-                    },
-                )
-                .await;
+                        engine.inner.db.add_log(
+                            "warning",
+                            &format!(
+                                "{}: checking if still live (attempt {consecutive_retries}/{MAX_RECORDING_RETRIES})",
+                                stream_clone.name
+                            ),
+                        );
+
+                        tokio::select! {
+                            _ = &mut stop_rx => {
+                                requested_stop = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                        }
+
+                        let verify_res = if is_stripchat_url(&stream_clone.url) {
+                            engine.resolve_playable_input(&stream_clone).await
+                        } else {
+                            match engine.probe_url(&stream_clone.url).await {
+                                Ok(_) => engine.resolve_playable_input(&stream_clone).await,
+                                Err(e) => Err(e),
+                            }
+                        };
+
+                        let stopped_during_probe = {
+                            let recs = engine.inner.active_recordings.lock().unwrap();
+                            recs.get(&rec_id).map(|r| r.stopping).unwrap_or(true)
+                        };
+                        if stopped_during_probe {
+                            requested_stop = true;
+                            break;
+                        }
+
+                        match verify_res {
+                            Ok((fresh_url, _, _)) => {
+                                active_input = fresh_url;
+                                reconnected = true;
+                                engine.inner.db.add_log(
+                                    "info",
+                                    &format!(
+                                        "{}: broadcast confirmed live on attempt {consecutive_retries}/{MAX_RECORDING_RETRIES}, resuming recording",
+                                        stream_clone.name
+                                    ),
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                last_error = Some(err);
+                            }
+                        }
+                    }
+
+                    if requested_stop || !reconnected {
+                        break;
+                    }
+                }
 
                 let final_size = file_size_safe(&output_str);
                 let ended_at = Utc::now().to_rfc3339();
@@ -898,23 +1025,14 @@ impl StudioEngine {
                         map.remove(&stream_clone.id);
                     }
                     if let Some(mut r) = recs.remove(&rec_id) {
-                        match res {
-                            Ok(_) if final_size > 0 => {
-                                r.state = "completed".to_string();
-                                r.error = None;
-                            }
-                            Ok(_) => {
-                                r.state = "error".to_string();
-                                r.error = Some("No media segments received from stream.".to_string());
-                            }
-                            Err(e) if final_size > 0 => {
-                                r.state = "interrupted".to_string();
-                                r.error = Some(e);
-                            }
-                            Err(e) => {
-                                r.state = "error".to_string();
-                                r.error = Some(e);
-                            }
+                        if final_size > 0 {
+                            r.state = "completed".to_string();
+                            r.error = None;
+                        } else {
+                            r.state = "error".to_string();
+                            r.error = last_error.or_else(|| {
+                                Some("No media segments received from stream.".to_string())
+                            });
                         }
                         engine.inner.db.update_recording_status(
                             rec_id,
@@ -951,9 +1069,15 @@ impl StudioEngine {
 
         tokio::spawn(async move {
             let mut input_url = initial_input;
+            let mut current_output_str = output_str.clone();
+            let mut current_part_started = initial_started_at;
+            let mut part_index: u32 = 1;
+            let mut consecutive_retries: u32 = 0;
+            let mut saved_previous_parts = false;
             let mut last_error: Option<String> = None;
 
             loop {
+                let attempt_started = Instant::now();
                 let mut args: Vec<String> = vec![
                     "-y".into(),
                     "-hide_banner".into(),
@@ -987,7 +1111,7 @@ impl StudioEngine {
                 } else if stream_clone.container == "mp4" {
                     args.extend(["-movflags".into(), "+faststart".into()]);
                 }
-                args.push(output_str.clone());
+                args.push(current_output_str.clone());
 
                 let spawn_res = command_no_window("ffmpeg")
                     .args(&args)
@@ -1017,7 +1141,7 @@ impl StudioEngine {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 let mut requested_stop = false;
 
-                let exit_status = loop {
+                let _exit_status = loop {
                     tokio::select! {
                         _ = &mut stop_rx, if !requested_stop => {
                             requested_stop = true;
@@ -1037,14 +1161,15 @@ impl StudioEngine {
                             break status;
                         }
                         _ = tick.tick() => {
-                            let has_bytes = file_size_safe(&output_str) > 0;
-                            if has_bytes {
+                            let written_now = file_size_safe(&current_output_str);
+                            if written_now > 0 {
                                 let mut snap_to_emit = None;
                                 {
                                     let mut recs = engine.inner.active_recordings.lock().unwrap();
                                     if let Some(r) = recs.get_mut(&rec_id) {
                                         if r.state == "starting" || r.state == "reconnecting" {
                                             r.state = "recording".to_string();
+                                            r.error = None;
                                             engine.inner.db.update_recording_status(rec_id, "recording", None, None);
                                             snap_to_emit = Some(Self::recording_snapshot(r));
                                         }
@@ -1068,9 +1193,10 @@ impl StudioEngine {
                     break;
                 }
 
-                let code_ok = exit_status.map(|s| s.success()).unwrap_or(false);
-                if code_ok {
-                    break;
+                // Reset retry counter if this part recorded real media for at least 15 seconds
+                let part_size = file_size_safe(&current_output_str);
+                if part_size > 65_536 && attempt_started.elapsed() >= Duration::from_secs(15) {
+                    consecutive_retries = 0;
                 }
 
                 last_error = stderr_text
@@ -1078,49 +1204,129 @@ impl StudioEngine {
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .map(|s| s.trim().to_string())
-                    .or_else(|| Some("Stream interrupted unexpectedly.".to_string()));
+                    .or_else(|| Some("Stream ended or interrupted; verifying broadcast…".to_string()));
 
-                // Attempt reconnect up to 3 times if output is non-segmented and user didn't stop
-                let current_retries = {
-                    let mut recs = engine.inner.active_recordings.lock().unwrap();
-                    if let Some(r) = recs.get_mut(&rec_id) {
-                        r.retry_count += 1;
-                        r.state = "reconnecting".to_string();
-                        r.error = last_error.clone();
-                        let snap = Self::recording_snapshot(r);
-                        let count = r.retry_count;
-                        drop(recs);
-                        engine.inner.db.update_recording_status(
-                            rec_id,
-                            "reconnecting",
-                            None,
-                            last_error.as_deref(),
-                        );
-                        engine.emit_event("streamx://recording", &snap);
-                        count
+                // Verify up to 5 times whether the source is still broadcasting before finalizing
+                let mut reconnected = false;
+                while consecutive_retries < MAX_RECORDING_RETRIES {
+                    consecutive_retries += 1;
+                    let status_msg = format!(
+                        "Stream interrupted; checking broadcast (attempt {consecutive_retries}/{MAX_RECORDING_RETRIES})…"
+                    );
+                    {
+                        let mut recs = engine.inner.active_recordings.lock().unwrap();
+                        if let Some(r) = recs.get_mut(&rec_id) {
+                            if r.stopping {
+                                requested_stop = true;
+                                break;
+                            }
+                            r.retry_count = consecutive_retries;
+                            r.state = "reconnecting".to_string();
+                            r.error = Some(status_msg.clone());
+                            let snap = Self::recording_snapshot(r);
+                            drop(recs);
+                            engine.inner.db.update_recording_status(
+                                rec_id,
+                                "reconnecting",
+                                None,
+                                Some(&status_msg),
+                            );
+                            engine.emit_event("streamx://recording", &snap);
+                        } else {
+                            requested_stop = true;
+                            break;
+                        }
+                    }
+
+                    engine.inner.db.add_log(
+                        "warning",
+                        &format!(
+                            "{}: verifying broadcast before finalizing (attempt {consecutive_retries}/{MAX_RECORDING_RETRIES})",
+                            stream_clone.name
+                        ),
+                    );
+
+                    // Wait retry_secs or cancel immediately if user clicks Stop
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            requested_stop = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                    }
+
+                    let verify_res = if is_stripchat_url(&stream_clone.url) {
+                        engine.resolve_playable_input(&stream_clone).await
                     } else {
+                        match engine.probe_url(&stream_clone.url).await {
+                            Ok(_) => engine.resolve_playable_input(&stream_clone).await,
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    let stopped_during_probe = {
+                        let recs = engine.inner.active_recordings.lock().unwrap();
+                        recs.get(&rec_id).map(|r| r.stopping).unwrap_or(true)
+                    };
+                    if stopped_during_probe {
+                        requested_stop = true;
                         break;
                     }
-                };
 
-                if current_retries > 3 || segment_minutes > 0 {
+                    match verify_res {
+                        Ok((fresh_url, _, _)) => {
+                            input_url = fresh_url;
+                            reconnected = true;
+                            engine.inner.db.add_log(
+                                "info",
+                                &format!(
+                                    "{}: still live on attempt {consecutive_retries}/{MAX_RECORDING_RETRIES}, resuming recording",
+                                    stream_clone.name
+                                ),
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            last_error = Some(err);
+                        }
+                    }
+                }
+
+                if requested_stop || !reconnected {
                     break;
                 }
 
-                // Wait retry_secs or cancel immediately if user hits Stop
-                tokio::select! {
-                    _ = &mut stop_rx => break,
-                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
-                }
+                // Preserve previous recorded file cleanly instead of overwriting with -y
+                if segment_minutes == 0 && file_size_safe(&current_output_str) > 0 {
+                    let part_ended = Utc::now().to_rfc3339();
+                    engine.inner.db.insert_completed_recording(
+                        stream_clone.id,
+                        &stream_clone.name,
+                        &current_output_str,
+                        &stream_clone.container,
+                        &current_part_started,
+                        &part_ended,
+                    );
+                    saved_previous_parts = true;
 
-                if let Ok((fresh_url, _, _)) = engine.resolve_playable_input(&stream_clone).await {
-                    input_url = fresh_url;
-                } else {
-                    break;
+                    part_index += 1;
+                    let next_path = rec_dir_clone.join(format!(
+                        "{base_name_clone}_part{part_index}.{}",
+                        stream_clone.container
+                    ));
+                    current_output_str = next_path.to_string_lossy().to_string();
+                    current_part_started = Utc::now().to_rfc3339();
+                    engine
+                        .inner
+                        .db
+                        .update_recording_path(rec_id, &current_output_str);
+                    if let Some(r) = engine.inner.active_recordings.lock().unwrap().get_mut(&rec_id) {
+                        r.path = current_output_str.clone();
+                    }
                 }
             }
 
-            let final_size = file_size_safe(&output_str);
+            let final_size = file_size_safe(&current_output_str);
             let ended_at = Utc::now().to_rfc3339();
             let final_snap = {
                 let mut recs = engine.inner.active_recordings.lock().unwrap();
@@ -1129,27 +1335,33 @@ impl StudioEngine {
                     map.remove(&stream_clone.id);
                 }
                 if let Some(mut r) = recs.remove(&rec_id) {
-                    let succeeded = (r.stopping && final_size > 0) || (final_size > 0 && last_error.is_none());
-                    r.state = if succeeded {
-                        "completed".to_string()
-                    } else if final_size > 0 {
-                        "interrupted".to_string()
+                    if final_size > 0 {
+                        r.state = "completed".to_string();
+                        r.error = None;
+                        engine.inner.db.update_recording_status(
+                            rec_id,
+                            &r.state,
+                            Some(&ended_at),
+                            None,
+                        );
+                    } else if saved_previous_parts {
+                        // Previous parts were already saved as completed recordings; remove empty trailing part
+                        let _ = fs::remove_file(&current_output_str);
+                        let _ = engine.inner.db.delete_recording_row(rec_id);
+                        r.state = "completed".to_string();
+                        r.error = None;
                     } else {
-                        "error".to_string()
-                    };
-                    r.error = if r.state == "completed" {
-                        None
-                    } else {
-                        last_error.or_else(|| {
+                        r.state = "error".to_string();
+                        r.error = last_error.or_else(|| {
                             Some("FFmpeg could not capture this source URL.".to_string())
-                        })
-                    };
-                    engine.inner.db.update_recording_status(
-                        rec_id,
-                        &r.state,
-                        Some(&ended_at),
-                        r.error.as_deref(),
-                    );
+                        });
+                        engine.inner.db.update_recording_status(
+                            rec_id,
+                            &r.state,
+                            Some(&ended_at),
+                            r.error.as_deref(),
+                        );
+                    }
                     Some(Self::recording_snapshot(&r))
                 } else {
                     None

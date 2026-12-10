@@ -104,6 +104,7 @@ type ActiveRecording = {
   bitrate: number | null
   proc: ChildProcess | null
   stopping: boolean
+  cancelWait?: () => void
 }
 
 type ActivePreview = {
@@ -540,14 +541,21 @@ async function startRecordingSession(stream: StreamRecord) {
 
   const stamp = new Date().toISOString()
   const safeStamp = stamp.replace(/[:.]/g, '-')
-  const fileName = `${sanitizeFilename(stream.name)}_${safeStamp}.${stream.container}`
-  const outputPath = path.join(recDir, fileName)
+  const baseName = `${sanitizeFilename(stream.name)}_${safeStamp}`
+  const segmentMinutes = Math.max(0, Number(state.settings.segment_minutes || '0'))
+  const retrySeconds = Math.max(2, Number(state.settings.retry_seconds || '10'))
+  const MAX_RECORDING_RETRIES = 5
+
+  let currentOutputPath =
+    segmentMinutes > 0
+      ? path.join(recDir, `${baseName}_%03d.${stream.container}`)
+      : path.join(recDir, `${baseName}.${stream.container}`)
 
   const recRecord: RecordingRecord = {
     id: state.nextRecordingId++,
     stream_id: stream.id,
     stream_name: stream.name,
-    path: outputPath,
+    path: currentOutputPath,
     format: stream.container,
     started_at: stamp,
     ended_at: null,
@@ -564,7 +572,7 @@ async function startRecordingSession(stream: StreamRecord) {
     url: stream.url,
     state: 'starting',
     started_at_ms: Date.now(),
-    path: outputPath,
+    path: currentOutputPath,
     error: null,
     retry_count: 0,
     resolution: resolved.resolution,
@@ -573,64 +581,229 @@ async function startRecordingSession(stream: StreamRecord) {
     stopping: false,
   }
 
-  const args = [
-    '-y',
-    '-hide_banner',
-    '-loglevel', 'warning',
-    '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-    '-allowed_extensions', 'ALL',
-    '-reconnect', '1',
-    '-reconnect_streamed', '1',
-    '-reconnect_delay_max', '5',
-    '-i', resolved.inputUrl,
-    '-c', 'copy',
-  ]
-  if (stream.container === 'mp4') {
-    args.push('-movflags', '+faststart')
-  }
-  args.push(outputPath)
-
-  const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
-  active.proc = proc
   activeRecordings.set(recRecord.id, active)
   streamRecordingMap.set(stream.id, recRecord.id)
 
-  let stderrBuf = ''
-  proc.stderr?.on('data', (chunk: Buffer) => {
-    const text = chunk.toString()
-    stderrBuf = (stderrBuf + text).slice(-1500)
-    if (active.state === 'starting' && getFileSizeSafe(outputPath) > 0) {
-      active.state = 'recording'
-      recRecord.status = 'recording'
-      saveState()
-      broadcast('recording', recordingSnapshot(active))
-    }
-  })
+  const initialSnap = recordingSnapshot(active)
+  addLog('info', `Recording started: ${stream.name}`)
+  broadcast('recording', initialSnap)
 
-  const checkStarted = setInterval(() => {
-    if (!activeRecordings.has(recRecord.id)) {
-      clearInterval(checkStarted)
-      return
-    }
-    if (active.state === 'starting' && getFileSizeSafe(outputPath) > 0) {
-      active.state = 'recording'
-      recRecord.status = 'recording'
-      saveState()
-      broadcast('recording', recordingSnapshot(active))
-    }
-  }, 1000)
+  const sleepOrStop = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (active.stopping) {
+        resolve()
+        return
+      }
+      const timer = setTimeout(() => {
+        active.cancelWait = undefined
+        resolve()
+      }, ms)
+      active.cancelWait = () => {
+        clearTimeout(timer)
+        active.cancelWait = undefined
+        resolve()
+      }
+    })
 
-  proc.on('close', (code) => {
-    clearInterval(checkStarted)
-    const size = getFileSizeSafe(outputPath)
-    const succeeded = active.stopping || code === 0 || size > 0
-    active.state = succeeded && size > 0 ? 'completed' : 'error'
-    if (active.state === 'error') {
-      active.error = stderrBuf.trim().split('\n').pop() || 'FFmpeg could not capture this source URL.'
+  const runFfmpegAttempt = (inputUrl: string, outputPath: string) =>
+    new Promise<{ stderrBuf: string; spawnError?: string }>((resolve) => {
+      const args = [
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'warning',
+        '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+        '-allowed_extensions', 'ALL',
+        '-reconnect', '1',
+        '-reconnect_streamed', '1',
+        '-reconnect_delay_max', '5',
+        '-i', inputUrl,
+        '-c', 'copy',
+      ]
+      if (segmentMinutes > 0) {
+        args.push(
+          '-f', 'segment',
+          '-segment_time', String(segmentMinutes * 60),
+          '-reset_timestamps', '1'
+        )
+      } else if (stream.container === 'mp4') {
+        args.push('-movflags', '+faststart')
+      }
+      args.push(outputPath)
+
+      const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] })
+      active.proc = proc
+
+      let stderrBuf = ''
+      let settled = false
+
+      const markRecordingIfWritten = () => {
+        if (
+          (active.state === 'starting' || active.state === 'reconnecting') &&
+          getFileSizeSafe(outputPath) > 0
+        ) {
+          active.state = 'recording'
+          active.error = null
+          recRecord.status = 'recording'
+          recRecord.error = null
+          saveState()
+          broadcast('recording', recordingSnapshot(active))
+        }
+      }
+
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        stderrBuf = (stderrBuf + chunk.toString()).slice(-1500)
+        markRecordingIfWritten()
+      })
+
+      const checkStarted = setInterval(() => {
+        if (!activeRecordings.has(recRecord.id) || settled) {
+          clearInterval(checkStarted)
+          return
+        }
+        markRecordingIfWritten()
+      }, 1000)
+
+      proc.on('close', () => {
+        if (settled) return
+        settled = true
+        clearInterval(checkStarted)
+        active.proc = null
+        resolve({ stderrBuf })
+      })
+
+      proc.on('error', (err) => {
+        if (settled) return
+        settled = true
+        clearInterval(checkStarted)
+        active.proc = null
+        resolve({ stderrBuf, spawnError: err.message })
+      })
+    })
+
+  void (async () => {
+    let inputUrl = resolved.inputUrl
+    let currentPartStarted = stamp
+    let partIndex = 1
+    let consecutiveRetries = 0
+    let savedPreviousParts = false
+    let lastError: string | null = null
+
+    while (!active.stopping) {
+      const attemptStarted = Date.now()
+      const { stderrBuf, spawnError } = await runFfmpegAttempt(inputUrl, currentOutputPath)
+
+      if (spawnError) {
+        lastError = `Failed to launch FFmpeg: ${spawnError}`
+        break
+      }
+
+      if (active.stopping) {
+        break
+      }
+
+      const partSize = getFileSizeSafe(currentOutputPath)
+      if (partSize > 65_536 && Date.now() - attemptStarted >= 15_000) {
+        consecutiveRetries = 0
+      }
+
+      const stderrLine = stderrBuf
+        .split('\n')
+        .reverse()
+        .find((l) => l.trim().length > 0)
+        ?.trim()
+      lastError = stderrLine || 'Stream ended or interrupted; verifying broadcast…'
+
+      let reconnected = false
+      while (consecutiveRetries < MAX_RECORDING_RETRIES && !active.stopping) {
+        consecutiveRetries += 1
+        const statusMsg = `Stream interrupted; checking broadcast (attempt ${consecutiveRetries}/${MAX_RECORDING_RETRIES})…`
+        active.retry_count = consecutiveRetries
+        active.state = 'reconnecting'
+        active.error = statusMsg
+        recRecord.status = 'reconnecting'
+        recRecord.error = statusMsg
+        saveState()
+        broadcast('recording', recordingSnapshot(active))
+        addLog(
+          'warning',
+          `${stream.name}: verifying broadcast before finalizing (attempt ${consecutiveRetries}/${MAX_RECORDING_RETRIES})`
+        )
+
+        await sleepOrStop(retrySeconds * 1000)
+        if (active.stopping) break
+
+        try {
+          if (!isStripchatUrl(stream.url)) {
+            await probeStreamUrl(stream.url)
+          }
+          const fresh = await resolvePlayableInput(stream)
+          if (active.stopping) break
+          inputUrl = fresh.inputUrl
+          reconnected = true
+          addLog(
+            'info',
+            `${stream.name}: still live on attempt ${consecutiveRetries}/${MAX_RECORDING_RETRIES}, resuming recording`
+          )
+          break
+        } catch (err: any) {
+          lastError = err?.message || 'Broadcast check failed.'
+        }
+      }
+
+      if (active.stopping || !reconnected) {
+        break
+      }
+
+      if (segmentMinutes === 0 && getFileSizeSafe(currentOutputPath) > 0) {
+        const partEnded = new Date().toISOString()
+        state.recordings.push({
+          id: state.nextRecordingId++,
+          stream_id: stream.id,
+          stream_name: stream.name,
+          path: currentOutputPath,
+          format: stream.container,
+          started_at: currentPartStarted,
+          ended_at: partEnded,
+          status: 'completed',
+          error: null,
+        })
+        savedPreviousParts = true
+
+        partIndex += 1
+        currentOutputPath = path.join(recDir, `${baseName}_part${partIndex}.${stream.container}`)
+        currentPartStarted = new Date().toISOString()
+        recRecord.path = currentOutputPath
+        recRecord.started_at = currentPartStarted
+        active.path = currentOutputPath
+        saveState()
+      }
     }
-    recRecord.status = active.state
-    recRecord.ended_at = new Date().toISOString()
-    recRecord.error = active.error
+
+    const finalSize = getFileSizeSafe(currentOutputPath)
+    const endedAt = new Date().toISOString()
+    if (finalSize > 0) {
+      active.state = 'completed'
+      active.error = null
+      recRecord.status = 'completed'
+      recRecord.ended_at = endedAt
+      recRecord.error = null
+    } else if (savedPreviousParts) {
+      try {
+        if (fs.existsSync(currentOutputPath)) fs.unlinkSync(currentOutputPath)
+      } catch {
+        // ignore cleanup error
+      }
+      const idx = state.recordings.findIndex((r) => r.id === recRecord.id)
+      if (idx !== -1) state.recordings.splice(idx, 1)
+      active.state = 'completed'
+      active.error = null
+    } else {
+      active.state = 'error'
+      active.error = lastError || 'FFmpeg could not capture this source URL.'
+      recRecord.status = 'error'
+      recRecord.ended_at = endedAt
+      recRecord.error = active.error
+    }
     saveState()
 
     const snap = recordingSnapshot(active)
@@ -642,29 +815,12 @@ async function startRecordingSession(stream: StreamRecord) {
       active.state === 'completed' ? 'info' : 'error',
       active.state === 'completed'
         ? `Recording completed: ${stream.name}`
-        : `Recording failed (${stream.name}): ${active.error}`
+        : `Recording ended (${stream.name}): ${active.error}`
     )
     broadcast('recording-finished', snap)
-  })
+  })()
 
-  proc.on('error', (err) => {
-    clearInterval(checkStarted)
-    active.state = 'error'
-    active.error = err.message
-    recRecord.status = 'error'
-    recRecord.ended_at = new Date().toISOString()
-    recRecord.error = err.message
-    saveState()
-    activeRecordings.delete(recRecord.id)
-    if (streamRecordingMap.get(stream.id) === recRecord.id) {
-      streamRecordingMap.delete(stream.id)
-    }
-    broadcast('recording-finished', recordingSnapshot(active))
-  })
-
-  addLog('info', `Recording started: ${stream.name}`)
-  broadcast('recording', recordingSnapshot(active))
-  return recordingSnapshot(active)
+  return initialSnap
 }
 
 function stopRecordingSession(streamId: number) {
@@ -675,6 +831,7 @@ function stopRecordingSession(streamId: number) {
   }
   active.stopping = true
   active.state = 'finalizing'
+  active.cancelWait?.()
   const recRecord = state.recordings.find((r) => r.id === active.recording_id)
   if (recRecord) {
     recRecord.status = 'finalizing'

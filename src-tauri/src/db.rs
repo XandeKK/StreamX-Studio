@@ -505,6 +505,33 @@ impl Database {
         }
     }
 
+    pub fn update_recording_path(&self, id: i64, path: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE recordings SET path = ?1 WHERE id = ?2",
+                params![path, id],
+            );
+        }
+    }
+
+    pub fn insert_completed_recording(
+        &self,
+        stream_id: i64,
+        stream_name: &str,
+        path: &str,
+        format: &str,
+        started_at: &str,
+        ended_at: &str,
+    ) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO recordings (stream_id, stream_name, path, format, started_at, ended_at, status, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'completed', NULL)",
+                params![stream_id, stream_name, path, format, started_at, ended_at],
+            );
+        }
+    }
+
     pub fn list_recordings(&self) -> Result<Vec<RecordingRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
