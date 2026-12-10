@@ -1,399 +1,2272 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
 import {
-  Activity, AlertTriangle, Archive, ArrowDownToLine, ArrowUpRight, Check, ChevronDown,
-  CircleHelp, Clock3, Cpu, ExternalLink, FileVideo2, Film, FolderOpen, Gauge, Globe,
-  HardDrive, LayoutGrid, List, LoaderCircle, Maximize, MonitorPlay, MoreHorizontal,
-  Network, Pause, Play, Plus, Radio, RefreshCw, Search, Settings as SettingsIcon,
-  SlidersHorizontal, Square, Terminal, Trash2, Video, Volume2, Wifi, WifiOff, X,
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Cpu,
+  Disc,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  History,
+  LayoutGrid,
+  ListVideo,
+  Loader2,
+  Menu,
+  Monitor,
+  Pencil,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Save,
+  ScrollText,
+  Search,
+  SearchCheck,
+  Settings as SettingsIcon,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Tv,
+  Wifi,
+  X,
 } from 'lucide-react'
-import { request, wsUrl } from './api'
-import type { PlaybackSession, Recording, Settings, Stream } from './types'
-import VideoPreview from './VideoPreview'
-import TimeShiftPlayer from './TimeShiftPlayer'
+import {
+  createStream,
+  deleteRecording,
+  deleteStream,
+  getDiagnostics,
+  getHealth,
+  getSettings,
+  getSystemInfo,
+  initMediaBase,
+  isTauriRuntime,
+  listLogs,
+  listRecordings,
+  listStreams,
+  openExternalBrowser,
+  openPath,
+  probeStream,
+  saveSettings,
+  startPreview,
+  startRecording,
+  startTimeShift,
+  stopPreview,
+  stopRecording,
+  stopTimeShift,
+  subscribeEvents,
+  updateStream,
+} from './api'
+import {
+  ConfirmModal,
+  RecordingPlayerModal,
+  StreamDetailModal,
+  StreamEditorModal,
+} from './components/Modals'
+import {
+  clearResumePosition,
+  formatBitrate,
+  formatBytes,
+  formatDateTime,
+  formatDuration,
+  formatRate,
+  isRecordingActiveState,
+  loadResumeMap,
+  type ResumeEntry,
+} from './components/format'
+import { VideoPreview } from './VideoPreview'
+import type {
+  DiagnosticsInfo,
+  HealthInfo,
+  LogEntry,
+  NavSection,
+  RecordingItem,
+  Settings,
+  StreamItem,
+  StreamPayload,
+  SystemInfo,
+} from './types'
 
-type Page = 'Dashboard' | 'Live Streams' | 'Recordings' | 'Playback Library' | 'Stream Manager' | 'Settings' | 'Browser' | 'Logs'
-type Log = { id: number; at: string; level: string; message: string }
-type SystemInfo = { cpu?: number | null; ram?: number | null; network_bps?: number | null; disk?: { free: number; total: number; low: boolean } }
-const navigation: { label: Page; icon: typeof LayoutGrid }[] = [
-  { label: 'Dashboard', icon: LayoutGrid }, { label: 'Live Streams', icon: Radio },
-  { label: 'Recordings', icon: Video }, { label: 'Playback Library', icon: Film },
-  { label: 'Stream Manager', icon: SlidersHorizontal }, { label: 'Settings', icon: SettingsIcon },
-]
-const initialStream = { name: '', url: '', group_name: 'General', quality: 'best', container: 'mkv', auto_record: false, monitor: true }
-const playbackKey = 'streamx-playback-positions'
+type Toast = {
+  id: number
+  kind: 'info' | 'success' | 'error'
+  text: string
+}
 
-function bytes(value = 0) {
-  if (!Number.isFinite(value) || value <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1)
-  return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`
-}
-function duration(value = 0) {
-  const total = Math.max(0, Math.floor(value))
-  const hours = Math.floor(total / 3600)
-  return `${hours ? `${String(hours).padStart(2, '0')}:` : ''}${String(Math.floor(total % 3600 / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
-}
-function dateText(value?: string | null) { return value ? new Date(value).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—' }
-function State({ value, kind }: { value: string; kind?: string }) {
-  const state = value || 'unknown'
-  const tone = kind || (['recording', 'live', 'playing', 'completed'].includes(state) ? 'good' : ['reconnecting', 'starting', 'stopping'].includes(state) ? 'warm' : state === 'error' || state === 'offline' ? 'bad' : 'neutral')
-  return <span className={`state-tag ${tone}`}><i/>{state.replaceAll('_', ' ')}</span>
-}
-function SectionHeading({ kicker, title, subtitle, actions }: { kicker: string; title: string; subtitle: string; actions?: ReactNode }) {
-  return <div className="section-heading"><div><div className="kicker">{kicker}</div><h1>{title}</h1><p>{subtitle}</p></div>{actions && <div className="heading-actions">{actions}</div>}</div>
+const DEFAULT_SYSTEM: SystemInfo = {
+  cpu: 0,
+  ram: 0,
+  network_bps: 0,
+  disk: { free: 0, total: 0, low: false },
 }
 
 export default function App() {
-  const [page, setPage] = useState<Page>('Dashboard')
-  const [streams, setStreams] = useState<Stream[]>([])
-  const [recordings, setRecordings] = useState<Recording[]>([])
+  const [nav, setNav] = useState<NavSection>('overview')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+
+  const [streams, setStreams] = useState<StreamItem[]>([])
+  const [recordings, setRecordings] = useState<RecordingItem[]>([])
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [system, setSystem] = useState<SystemInfo>(DEFAULT_SYSTEM)
   const [settings, setSettings] = useState<Settings | null>(null)
-  const [system, setSystem] = useState<SystemInfo>({})
-  const [logs, setLogs] = useState<Log[]>([])
-  const [backendHealth, setBackendHealth] = useState<any>(null)
-  const [toast, setToast] = useState('')
-  const [busy, setBusy] = useState<number | null>(null)
-  const [layout, setLayout] = useState<'grid' | 'list'>('grid')
-  const [query, setQuery] = useState('')
-  const [selectedId, setSelectedId] = useState<number | null>(null)
-  const [editor, setEditor] = useState<Stream | null | false>(false)
-  const [playingRecording, setPlayingRecording] = useState<Recording | null>(null)
-  const [positions, setPositions] = useState<Record<number, number>>(() => {
-    try { return JSON.parse(localStorage.getItem(playbackKey) || '{}') } catch { return {} }
-  })
+  const [settingsDraft, setSettingsDraft] = useState<Settings | null>(null)
+  const [health, setHealth] = useState<HealthInfo | null>(null)
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null)
+  const [initialLoading, setInitialLoading] = useState(true)
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [toasts, setToasts] = useState<Toast[]>([])
 
-  const refresh = useCallback(async () => {
-    try {
-      const [nextStreams, nextRecordings, nextSettings, nextSystem, nextLogs, health] = await Promise.all([
-        request<Stream[]>('/api/streams'), request<Recording[]>('/api/recordings'), request<Settings>('/api/settings'),
-        request<SystemInfo>('/api/system'), request<Log[]>('/api/logs'), request('/health'),
-      ])
-      setStreams(nextStreams); setRecordings(nextRecordings); setSettings(nextSettings); setSystem(nextSystem); setLogs(nextLogs); setBackendHealth(health)
-    } catch { setBackendHealth({ ok: false }) }
+  // Filters & view state
+  const [streamSearch, setStreamSearch] = useState('')
+  const [groupFilter, setGroupFilter] = useState('All')
+  const [monitorCols, setMonitorCols] = useState<2 | 3>(2)
+  const [recSearch, setRecSearch] = useState('')
+  const [recDateFilter, setRecDateFilter] = useState('')
+  const [logLevelFilter, setLogLevelFilter] = useState<'all' | 'info' | 'warning' | 'error'>('all')
+  const [logSearch, setLogSearch] = useState('')
+  const [browserUrl, setBrowserUrl] = useState('https://stripchat.com')
+  const [resumeMap, setResumeMap] = useState<Record<number, ResumeEntry>>(() => loadResumeMap())
+
+  // Modals
+  const [editorState, setEditorState] = useState<{
+    open: boolean
+    editing?: StreamItem | null
+    prefillUrl?: string
+  }>({ open: false })
+  const [detailState, setDetailState] = useState<{
+    streamId: number
+    mode: 'preview' | 'timeshift'
+  } | null>(null)
+  const [playingRec, setPlayingRec] = useState<RecordingItem | null>(null)
+  const [confirmState, setConfirmState] = useState<{
+    title: string
+    message: string
+    confirmLabel: string
+    action: () => Promise<void>
+  } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+
+  const pushToast = useCallback((kind: Toast['kind'], text: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000)
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 4200)
   }, [])
-  useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 2500); return () => clearInterval(timer) }, [refresh])
-  useEffect(() => {
-    let socket: WebSocket | null = null
-    let retry = 0
-    let closed = false
-    const connect = async () => {
-      const token = await window.streamx?.getApiToken()
-      if (closed) return
-      socket = new WebSocket(wsUrl(token))
-      socket.onmessage = event => {
-        const message = JSON.parse(event.data)
-        if (message.event === 'system') setSystem(message.data)
-        if (message.event === 'stream-status' || message.event === 'recording' || message.event === 'recording-finished') void refresh()
-      }
-      socket.onclose = () => { if (!closed) retry = window.setTimeout(connect, 1800) }
-    }
-    void connect()
-    return () => { closed = true; clearTimeout(retry); socket?.close() }
-  }, [refresh])
-  useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(''), 4200); return () => clearTimeout(timer) }, [toast])
 
-  const liveCount = streams.filter(stream => stream.availability?.state === 'live').length
-  const recordingCount = streams.filter(stream => stream.session && !['completed', 'error'].includes(stream.session.state)).length
-  const playbackCount = streams.filter(stream => stream.timeshift && ['starting', 'playing', 'stopping'].includes(stream.timeshift.state)).length
-  const completedCount = recordings.filter(recording => recording.status === 'completed').length
-  const storage = recordings.reduce((total, recording) => total + recording.file_size, 0)
-  const visibleStreams = useMemo(() => streams.filter(stream => `${stream.name} ${stream.url} ${stream.group_name}`.toLowerCase().includes(query.toLowerCase())), [streams, query])
-  const selected = streams.find(stream => stream.id === selectedId) || null
-
-  async function streamAction(stream: Stream, action: 'record' | 'stop' | 'preview' | 'timeshift' | 'probe') {
-    setBusy(stream.id)
+  const refreshAll = useCallback(async (silent = false) => {
     try {
-      if (action === 'probe') {
-        const result = await request<{ qualities: string[] }>(`/api/streams/${stream.id}/probe`, { method: 'POST' })
-        setToast(`Source available · ${result.qualities.join(' · ')}`)
-      } else {
-        const method = action === 'preview' || action === 'record' || action === 'timeshift' ? 'POST' : 'POST'
-        await request(`/api/streams/${stream.id}/${action}`, { method })
-        setToast(action === 'record' ? 'Recording started.' : action === 'stop' ? 'Recording is finalizing.' : action === 'preview' ? 'Preview feed requested.' : 'Independent playback feed requested.')
+      const [sList, rList, sysInfo, cfg, hInfo, dInfo, lList] = await Promise.all([
+        listStreams(),
+        listRecordings(),
+        getSystemInfo(),
+        getSettings(),
+        getHealth(),
+        getDiagnostics(),
+        listLogs(),
+      ])
+      setStreams(sList)
+      setRecordings(rList)
+      setSystem(sysInfo)
+      setSettings(cfg)
+      setSettingsDraft((prev) => prev || cfg)
+      setHealth(hInfo)
+      setDiagnostics(dInfo)
+      setLogs(lList)
+    } catch (err) {
+      if (!silent) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to load studio state.')
       }
-      await refresh()
-    } catch (error) { setToast((error as Error).message) }
-    finally { setBusy(null) }
-  }
-  async function stopPreview(stream: Stream) {
-    try { await request(`/api/streams/${stream.id}/preview`, { method: 'DELETE' }); await refresh() }
-    catch (error) { setToast((error as Error).message) }
-  }
-  async function stopTimeShift(stream: Stream) {
-    try { await request(`/api/streams/${stream.id}/timeshift`, { method: 'DELETE' }); await refresh() }
-    catch (error) { setToast((error as Error).message) }
-  }
-  async function removeStream(stream: Stream) {
-    if (!window.confirm(`Remove “${stream.name}” from Stream Manager?`)) return
-    try { await request(`/api/streams/${stream.id}`, { method: 'DELETE' }); setSelectedId(null); await refresh() }
-    catch (error) { setToast((error as Error).message) }
-  }
-  async function removeRecording(recording: Recording) {
-    if (!window.confirm(`Delete “${recording.stream_name}” and its media file? This cannot be undone.`)) return
-    try { await request(`/api/recordings/${recording.id}`, { method: 'DELETE' }); await refresh() }
-    catch (error) { setToast((error as Error).message) }
-  }
-  function savePosition(recordingId: number, position: number) {
-    const next = { ...positions, [recordingId]: position }
-    setPositions(next)
-    localStorage.setItem(playbackKey, JSON.stringify(next))
-  }
-  function navigate(name: Page) { setPage(name); setQuery('') }
+    } finally {
+      setInitialLoading(false)
+    }
+  }, [pushToast])
 
-  return <div className="studio-shell">
-    <header className="top-navigation">
-      <button className="brand-lockup" onClick={() => navigate('Dashboard')} aria-label="StreamX Studio dashboard">
-        <span className="brand-emblem"><Radio size={19}/></span><span className="brand-word">STREAM<span>X</span><small>STUDIO</small></span>
-      </button>
-      <nav className="main-navigation" aria-label="Main navigation">
-        {navigation.map(item => <button key={item.label} className={`nav-link ${page === item.label ? 'active' : ''}`} onClick={() => navigate(item.label)}><item.icon size={15}/>{item.label}</button>)}
-      </nav>
-      <div className="nav-right">
-        <button className={`engine-status ${backendHealth?.ok ? 'online' : 'offline'}`} onClick={() => navigate('Settings')}><i/>{backendHealth?.ok ? 'ENGINE READY' : 'ENGINE OFFLINE'}</button>
-        <span className="nav-divider"/><button className="utility-link" onClick={() => navigate('Browser')} title="Open site browser"><Globe size={16}/></button><button className="utility-link" onClick={() => navigate('Logs')} title="Open activity log"><Terminal size={15}/></button>
-        <button className="utility-link" onClick={refresh} title="Refresh status"><RefreshCw size={15}/></button>
-        <span className="profile-mark">SX</span>
-      </div>
-    </header>
+  const refreshStreamsAndRecordings = useCallback(async () => {
+    try {
+      const [sList, rList] = await Promise.all([listStreams(), listRecordings()])
+      setStreams(sList)
+      setRecordings(rList)
+    } catch {
+      // Ignore transient poll failure
+    }
+  }, [])
 
-    <main className="workspace">
-      {page === 'Dashboard' && <Dashboard streams={visibleStreams} allCount={streams.length} liveCount={liveCount} recordingCount={recordingCount} playbackCount={playbackCount} completedCount={completedCount} storage={storage} system={system} query={query} setQuery={setQuery} layout={layout} setLayout={setLayout} busy={busy} onAdd={() => setEditor(null)} onOpen={setSelectedId} onAction={streamAction} onStopPreview={stopPreview} onStopPlayback={stopTimeShift} onEdit={(stream: Stream) => setEditor(stream)} onRemove={removeStream} onPage={navigate}/>}
-      {page === 'Live Streams' && <StreamPage title="Live stream monitor" kicker="SIGNAL MONITOR" subtitle="Watch source health and independently manage preview, capture, and playback sessions." streams={visibleStreams} query={query} setQuery={setQuery} layout={layout} setLayout={setLayout} busy={busy} onAdd={() => setEditor(null)} onOpen={setSelectedId} onAction={streamAction} onStopPreview={stopPreview} onStopPlayback={stopTimeShift} onEdit={(stream: Stream) => setEditor(stream)} onRemove={removeStream}/>}
-      {page === 'Stream Manager' && <ManagerPage streams={visibleStreams} query={query} setQuery={setQuery} onAdd={() => setEditor(null)} onEdit={(stream: Stream) => setEditor(stream)} onRemove={removeStream} onOpen={setSelectedId}/>}
-      {page === 'Recordings' && <RecordingPage recordings={recordings} query={query} setQuery={setQuery} positions={positions} onPlay={setPlayingRecording} onDelete={removeRecording} onOpen={(path: string) => window.streamx?.openPath(path)}/>}
-      {page === 'Playback Library' && <PlaybackLibrary recordings={recordings} query={query} setQuery={setQuery} positions={positions} onPlay={setPlayingRecording} onDelete={removeRecording} onOpen={(path: string) => window.streamx?.openPath(path)}/>}
-      {page === 'Settings' && <SettingsPage settings={settings} backendHealth={backendHealth} onSaved={refresh} toast={setToast} onOpenFolder={(path: string) => window.streamx?.openPath(path)}/>}
-      {page === 'Browser' && <BrowserPage toast={setToast}/>}
-      {page === 'Logs' && <LogsPage logs={logs} onRefresh={refresh}/>}
-    </main>
+  useEffect(() => {
+    let cleanup: (() => void) | null = null
+    void initMediaBase().then(() => {
+      void refreshAll(true)
+      cleanup = subscribeEvents({
+        onSnapshot: (snap) => {
+          if (snap.streams) setStreams(snap.streams)
+          if (snap.system) setSystem(snap.system)
+          if (snap.recordings) setRecordings(snap.recordings)
+        },
+        onSystem: (sys) => setSystem(sys),
+        onRecording: (session) => {
+          setStreams((prev) =>
+            prev.map((st) => (st.id === session.stream_id ? { ...st, session } : st))
+          )
+          setRecordings((prev) =>
+            prev.map((rec) =>
+              rec.id === session.recording_id
+                ? {
+                    ...rec,
+                    status: session.state,
+                    file_size: session.file_size,
+                    progress: session,
+                  }
+                : rec
+            )
+          )
+        },
+        onRecordingFinished: () => {
+          void refreshStreamsAndRecordings()
+          void listLogs().then(setLogs).catch(() => undefined)
+        },
+        onStreamStatus: () => {
+          void listStreams().then(setStreams).catch(() => undefined)
+        },
+      })
+    })
 
-    {editor !== false && <StreamEditor stream={editor || null} onClose={() => setEditor(false)} onSaved={async () => { setEditor(false); await refresh() }} toast={setToast}/>}
-    {selected && <StreamDetails stream={selected} system={system} onClose={() => { if (selected.timeshift) void stopTimeShift(selected); setSelectedId(null) }} onAction={streamAction} onStopPreview={stopPreview} onStopPlayback={stopTimeShift} onEdit={() => { setSelectedId(null); setEditor(selected) }} onRemove={() => void removeStream(selected)}/>}
-    {playingRecording && <RecordingPlayer recording={playingRecording} startAt={positions[playingRecording.id] || 0} onPosition={value => savePosition(playingRecording.id, value)} onClose={() => setPlayingRecording(null)}/>}
-    {toast && <div className="toast"><span>{toast}</span><button onClick={() => setToast('')} aria-label="Dismiss"><X size={15}/></button></div>}
-  </div>
-}
+    return () => {
+      cleanup?.()
+    }
+  }, [refreshAll, refreshStreamsAndRecordings])
 
-function Dashboard(props: any) {
-  const { streams, allCount, liveCount, recordingCount, playbackCount, completedCount, storage, system, query, setQuery, layout, setLayout, busy, onAdd, onOpen, onAction, onStopPreview, onStopPlayback, onEdit, onRemove, onPage } = props
-  const stats = [
-    { name: 'SOURCES', value: allCount, icon: Radio, note: 'Configured inputs', tone: 'violet' },
-    { name: 'ONLINE', value: liveCount, icon: Activity, note: 'Signal available', tone: 'green' },
-    { name: 'RECORDING', value: recordingCount, icon: Video, note: 'Independent captures', tone: 'red' },
-    { name: 'PLAYBACK', value: playbackCount, icon: MonitorPlay, note: 'Time-shift sessions', tone: 'blue' },
-    { name: 'COMPLETED', value: completedCount, icon: Archive, note: 'In media library', tone: 'gold' },
-    { name: 'STORAGE', value: bytes(storage), icon: HardDrive, note: 'Recording media', tone: 'violet' },
-    { name: 'DISK FREE', value: bytes(system.disk?.free || 0), icon: Gauge, note: 'Current volume', tone: 'green' },
-    { name: 'NETWORK', value: `${bytes(system.network_bps || 0)}/s`, icon: Network, note: 'System throughput', tone: 'blue' },
-    { name: 'CPU / RAM', value: `${system.cpu ?? '—'}% / ${system.ram ?? '—'}%`, icon: Cpu, note: 'System load', tone: 'gold' },
+  // Refresh active logs when switching into Activity Log
+  useEffect(() => {
+    if (nav === 'logs') {
+      void listLogs().then(setLogs).catch(() => undefined)
+    } else if (nav === 'settings') {
+      void Promise.all([getSettings(), getDiagnostics(), getHealth()])
+        .then(([cfg, diag, hlth]) => {
+          setSettings(cfg)
+          setSettingsDraft(cfg)
+          setDiagnostics(diag)
+          setHealth(hlth)
+        })
+        .catch(() => undefined)
+    }
+  }, [nav])
+
+  // Derived metrics
+  const activeRecordingStreams = useMemo(
+    () => streams.filter((s) => isRecordingActiveState(s.session?.state)),
+    [streams]
+  )
+  const liveStreams = useMemo(
+    () => streams.filter((s) => s.availability.state === 'live'),
+    [streams]
+  )
+  const activePreviews = useMemo(
+    () => streams.filter((s) => s.preview && s.preview.state !== 'error'),
+    [streams]
+  )
+  const groups = useMemo(() => {
+    const set = new Set<string>(['All'])
+    streams.forEach((s) => set.add(s.group_name || 'General'))
+    return Array.from(set)
+  }, [streams])
+
+  const filteredStreams = useMemo(() => {
+    const q = streamSearch.trim().toLowerCase()
+    return streams.filter((s) => {
+      if (groupFilter !== 'All' && s.group_name !== groupFilter) return false
+      if (!q) return true
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.url.toLowerCase().includes(q) ||
+        s.group_name.toLowerCase().includes(q)
+      )
+    })
+  }, [streams, streamSearch, groupFilter])
+
+  const filteredRecordings = useMemo(() => {
+    const q = recSearch.trim().toLowerCase()
+    return recordings.filter((r) => {
+      if (recDateFilter && !r.started_at.startsWith(recDateFilter)) return false
+      if (!q) return true
+      return (
+        r.stream_name.toLowerCase().includes(q) ||
+        r.format.toLowerCase().includes(q) ||
+        r.status.toLowerCase().includes(q)
+      )
+    })
+  }, [recordings, recSearch, recDateFilter])
+
+  const playableRecordings = useMemo(
+    () =>
+      filteredRecordings.filter(
+        (r) => r.exists && !isRecordingActiveState(r.status) && r.file_size > 0
+      ),
+    [filteredRecordings]
+  )
+
+  const continueWatching = useMemo(() => {
+    return playableRecordings
+      .filter((r) => resumeMap[r.id] && resumeMap[r.id].time > 3)
+      .sort((a, b) => (resumeMap[b.id]?.updatedAt || 0) - (resumeMap[a.id]?.updatedAt || 0))
+  }, [playableRecordings, resumeMap])
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase()
+    return logs.filter((entry) => {
+      if (logLevelFilter !== 'all' && entry.level.toLowerCase() !== logLevelFilter) return false
+      if (!q) return true
+      return entry.message.toLowerCase().includes(q) || entry.level.toLowerCase().includes(q)
+    })
+  }, [logs, logLevelFilter, logSearch])
+
+  const totalRecordingsBytes = useMemo(
+    () => recordings.reduce((acc, r) => acc + (r.exists ? r.file_size : 0), 0),
+    [recordings]
+  )
+
+  const detailStream = useMemo(
+    () => (detailState ? streams.find((s) => s.id === detailState.streamId) || null : null),
+    [detailState, streams]
+  )
+
+  // Actions
+  const handleSaveStream = async (payload: StreamPayload, id?: number) => {
+    if (id) {
+      await updateStream(id, payload)
+      pushToast('success', `Updated source "${payload.name}"`)
+    } else {
+      await createStream(payload)
+      pushToast('success', `Added source "${payload.name}"`)
+    }
+    await refreshStreamsAndRecordings()
+  }
+
+  const handleProbe = async (stream: StreamItem) => {
+    setBusyAction(`probe-${stream.id}`)
+    try {
+      const res = await probeStream(stream.id)
+      pushToast(
+        'success',
+        `${stream.name} is live (${res.qualities.slice(0, 4).join(', ')})`
+      )
+    } catch (err) {
+      pushToast('error', `${stream.name}: ${err instanceof Error ? err.message : 'Offline'}`)
+    } finally {
+      setBusyAction(null)
+      await listStreams().then(setStreams).catch(() => undefined)
+    }
+  }
+
+  const handleProbeAll = async () => {
+    if (!streams.length) return
+    setBusyAction('probe-all')
+    let liveCount = 0
+    for (const s of streams) {
+      try {
+        await probeStream(s.id)
+        liveCount++
+      } catch {
+        // continue
+      }
+    }
+    await listStreams().then(setStreams).catch(() => undefined)
+    setBusyAction(null)
+    pushToast('info', `Availability check complete: ${liveCount} of ${streams.length} live`)
+  }
+
+  const handleStartRecord = async (stream: StreamItem) => {
+    setBusyAction(`rec-${stream.id}`)
+    try {
+      await startRecording(stream.id)
+      pushToast('success', `Recording started for ${stream.name}`)
+      await refreshStreamsAndRecordings()
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to start recording')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStopRecord = async (stream: StreamItem) => {
+    setBusyAction(`stop-${stream.id}`)
+    try {
+      await stopRecording(stream.id)
+      pushToast('info', `Finalizing recording for ${stream.name}…`)
+      await refreshStreamsAndRecordings()
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to stop recording')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStartPreview = async (stream: StreamItem) => {
+    setBusyAction(`preview-${stream.id}`)
+    try {
+      const res = await startPreview(stream.id)
+      if (res.state === 'error' && res.error) {
+        pushToast('error', `${stream.name}: ${res.error}`)
+      }
+      await listStreams().then(setStreams).catch(() => undefined)
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not start live preview')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStopPreview = async (stream: StreamItem) => {
+    setBusyAction(`preview-${stream.id}`)
+    try {
+      await stopPreview(stream.id)
+      await listStreams().then(setStreams).catch(() => undefined)
+    } catch {
+      // ignore
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStartTimeShift = async (stream: StreamItem) => {
+    setBusyAction(`timeshift-${stream.id}`)
+    try {
+      const res = await startTimeShift(stream.id)
+      if (res.state === 'error' && res.error) {
+        pushToast('error', `${stream.name}: ${res.error}`)
+      }
+      await listStreams().then(setStreams).catch(() => undefined)
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not start time-shift buffer')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleStopTimeShift = async (stream: StreamItem) => {
+    try {
+      await stopTimeShift(stream.id)
+      await listStreams().then(setStreams).catch(() => undefined)
+    } catch {
+      // ignore
+    }
+  }
+
+  const requestDeleteStream = (stream: StreamItem) => {
+    setConfirmState({
+      title: 'Remove Stream Source',
+      message: `Remove "${stream.name}" from your channel list? Existing recording files on disk will not be deleted.`,
+      confirmLabel: 'Remove Source',
+      action: async () => {
+        await deleteStream(stream.id)
+        if (detailState?.streamId === stream.id) setDetailState(null)
+        pushToast('info', `Removed "${stream.name}"`)
+        await refreshStreamsAndRecordings()
+      },
+    })
+  }
+
+  const requestDeleteRecording = (rec: RecordingItem) => {
+    setConfirmState({
+      title: 'Delete Recording',
+      message: `Permanently delete the recording for "${rec.stream_name}" (${formatBytes(rec.file_size)}) from disk?`,
+      confirmLabel: 'Delete Permanently',
+      action: async () => {
+        await deleteRecording(rec.id)
+        clearResumePosition(rec.id)
+        setResumeMap(loadResumeMap())
+        if (playingRec?.id === rec.id) setPlayingRec(null)
+        pushToast('info', `Deleted recording "${rec.stream_name}"`)
+        await listRecordings().then(setRecordings).catch(() => undefined)
+      },
+    })
+  }
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!settingsDraft) return
+    setBusyAction('save-settings')
+    try {
+      const updated = await saveSettings(settingsDraft)
+      setSettings(updated)
+      setSettingsDraft(updated)
+      pushToast('success', 'Studio settings saved')
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not save settings')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const openDetail = (stream: StreamItem, mode: 'preview' | 'timeshift') => {
+    setDetailState({ streamId: stream.id, mode })
+    if (mode === 'preview' && !stream.preview) {
+      void handleStartPreview(stream)
+    } else if (mode === 'timeshift' && !stream.timeshift) {
+      void handleStartTimeShift(stream)
+    }
+  }
+
+  const handleOpenInOsBrowser = async (targetUrl: string) => {
+    const trimmed = targetUrl.trim()
+    if (!/^https?:\/\//i.test(trimmed)) {
+      pushToast('error', 'Enter a valid HTTP or HTTPS URL.')
+      return
+    }
+    try {
+      const opened = await openExternalBrowser(trimmed)
+      if (opened) {
+        pushToast('info', 'Opened URL in your system browser.')
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not open external browser.')
+    }
+  }
+
+  const navGroups: {
+    label: string
+    items: { id: NavSection; label: string; icon: typeof LayoutGrid; count?: number }[]
+  }[] = [
+    {
+      label: 'Operations',
+      items: [
+        { id: 'overview', label: 'Control Room', icon: LayoutGrid },
+        { id: 'monitors', label: 'Live Monitors', icon: Tv, count: activePreviews.length },
+        { id: 'streams', label: 'Stream Manager', icon: Radio, count: streams.length },
+      ],
+    },
+    {
+      label: 'Media Archive',
+      items: [
+        {
+          id: 'recordings',
+          label: 'Recordings',
+          icon: Disc,
+          count: activeRecordingStreams.length || undefined,
+        },
+        { id: 'library', label: 'Playback Library', icon: Film, count: playableRecordings.length },
+        { id: 'browser', label: 'Site Browser', icon: Globe },
+      ],
+    },
+    {
+      label: 'System',
+      items: [
+        { id: 'logs', label: 'Activity Log', icon: ScrollText },
+        { id: 'settings', label: 'Settings', icon: SettingsIcon },
+      ],
+    },
   ]
-  return <>
-    <SectionHeading kicker="BROADCAST CONTROL / 01" title="Control room" subtitle="A live view of your sources, recordings, and playback sessions."
-      actions={<><button className="button secondary" onClick={() => onPage('Playback Library')}><Film size={15}/>Playback library</button><button className="button primary" onClick={onAdd}><Plus size={16}/>Add source</button></>}/>
-    {system.disk?.low && <div className="disk-alert"><AlertTriangle size={17}/><span>Low disk space</span><small>{bytes(system.disk.free)} available on the recording volume</small><button className="text-link" onClick={() => onPage('Settings')}>Review settings <ArrowUpRight size={14}/></button></div>}
-    <div className="telemetry-grid">{stats.map(item => <div className="telemetry-card" key={item.name}><div className={`telemetry-icon ${item.tone}`}><item.icon size={16}/></div><span className="telemetry-label">{item.name}</span><strong>{item.value}</strong><small>{item.note}</small></div>)}</div>
-    <div className="monitor-heading"><div><div className="kicker">MULTI-SOURCE MONITOR</div><h2>Live sources <span>{streams.length}</span></h2><p>Click any monitor for detailed controls and independent playback.</p></div><div className="monitor-tools"><SearchBox value={query} onChange={setQuery}/><LayoutToggle layout={layout} setLayout={setLayout}/></div></div>
-    <StreamGrid streams={streams} layout={layout} busy={busy} onOpen={onOpen} onAction={onAction} onStopPreview={onStopPreview} onStopPlayback={onStopPlayback} onEdit={onEdit} onRemove={onRemove}/>
-    <div className="system-strip"><div className="system-strip-title"><span className="online-pulse"/><div><strong>System telemetry</strong><small>Live local machine metrics</small></div></div><Metric label="CPU" value={system.cpu == null ? '—' : `${system.cpu}%`}/><Metric label="MEMORY" value={system.ram == null ? '—' : `${system.ram}%`}/><Metric label="NETWORK" value={`${bytes(system.network_bps || 0)}/s`}/><Metric label="FREE SPACE" value={bytes(system.disk?.free || 0)}/></div>
-  </>
-}
 
-function StreamPage({ title, kicker, subtitle, streams, query, setQuery, layout, setLayout, busy, onAdd, onOpen, onAction, onStopPreview, onStopPlayback, onEdit, onRemove }: any) {
-  return <>
-    <SectionHeading kicker={kicker} title={title} subtitle={subtitle} actions={<button className="button primary" onClick={onAdd}><Plus size={15}/>Add source</button>}/>
-    <div className="monitor-tools wide"><SearchBox value={query} onChange={setQuery} placeholder="Find a source by name, group, or URL"/><LayoutToggle layout={layout} setLayout={setLayout}/></div>
-    <StreamGrid streams={streams} layout={layout} busy={busy} onOpen={onOpen} onAction={onAction} onStopPreview={onStopPreview} onStopPlayback={onStopPlayback} onEdit={onEdit} onRemove={onRemove}/>
-  </>
-}
-
-function SearchBox({ value, onChange, placeholder = 'Search sources…' }: { value: string; onChange: (value: string) => void; placeholder?: string }) {
-  return <label className="search-field"><Search size={15}/><input value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder}/>{value && <button onClick={() => onChange('')} aria-label="Clear search"><X size={13}/></button>}</label>
-}
-function LayoutToggle({ layout, setLayout }: { layout: 'grid' | 'list'; setLayout: (value: 'grid' | 'list') => void }) {
-  return <div className="layout-toggle"><button className={layout === 'grid' ? 'active' : ''} onClick={() => setLayout('grid')} title="Grid view"><LayoutGrid size={15}/></button><button className={layout === 'list' ? 'active' : ''} onClick={() => setLayout('list')} title="List view"><List size={15}/></button></div>
-}
-function Metric({ label, value }: { label: string; value: string }) { return <div className="strip-metric"><span>{label}</span><strong>{value}</strong></div> }
-
-function StreamGrid({ streams, layout, busy, onOpen, onAction, onStopPreview, onStopPlayback, onEdit, onRemove }: any) {
-  if (!streams.length) return <div className="empty-monitor"><div className="empty-icon"><Radio size={24}/></div><h3>No sources in this view</h3><p>Add a Streamlink website or direct stream URL to start monitoring.</p></div>
-  return <div className={`stream-grid ${layout}`}>{streams.map((stream: Stream) => <StreamCard key={stream.id} stream={stream} busy={busy === stream.id} onOpen={() => onOpen(stream.id)} onAction={(action: string) => onAction(stream, action)} onStopPreview={() => onStopPreview(stream)} onStopPlayback={() => onStopPlayback(stream)} onEdit={() => onEdit(stream)} onRemove={() => onRemove(stream)}/>)}</div>
-}
-
-function StreamCard({ stream, busy, onOpen, onAction, onStopPreview, onStopPlayback, onEdit, onRemove }: any) {
-  const recording = stream.session && !['completed', 'error'].includes(stream.session.state)
-  const preview = stream.preview && ['starting', 'playing', 'reconnecting'].includes(stream.preview.state)
-  const playback = stream.timeshift && ['starting', 'playing', 'stopping'].includes(stream.timeshift.state)
-  const url = (() => { try { return new URL(stream.url).host } catch { return stream.url } })()
-  return <article className="stream-card">
-    <div className="monitor-screen" onClick={onOpen} role="button" tabIndex={0} onKeyDown={event => event.key === 'Enter' && onOpen()}>
-      {preview ? <VideoPreview src={stream.preview.url} showControls={false}/> : <div className="monitor-placeholder"><div className="signal-grid"/><div className="placeholder-center"><span className="placeholder-icon"><Radio size={22}/></span><span>{stream.availability?.state === 'live' ? 'SOURCE ONLINE' : 'MONITOR STANDBY'}</span><small>{stream.availability?.state === 'live' ? 'Preview is not running' : 'Start a preview to inspect the feed'}</small></div><div className="monitor-time">{new Date().toLocaleTimeString([], { hour12: false })}</div></div>}
-      <div className="monitor-overlays"><State value={stream.availability?.state || 'unknown'} kind={stream.availability?.state === 'live' ? 'good' : 'neutral'}/>{recording && <State value="recording"/>}{playback && <span className="playback-chip"><Play size={10}/>PLAYBACK</span>}</div>
-      {!preview && <button className="monitor-preview-button" onClick={event => { event.stopPropagation(); onAction('preview') }} title="Start independent preview"><Play size={14}/></button>}
-      <button className="monitor-expand" onClick={event => { event.stopPropagation(); onOpen() }} title="Open stream details"><Maximize size={13}/></button>
-    </div>
-    <div className="stream-card-body">
-      <div className="stream-card-title"><div className="source-glyph"><Radio size={15}/></div><div className="stream-title-text"><strong>{stream.name}</strong><small>{url} <span>·</span> {stream.group_name || 'General'}</small></div><button className="dots-button" onClick={onEdit} title="Configure stream"><MoreHorizontal size={17}/></button></div>
-      <div className="stream-metrics"><div><span>QUALITY</span><strong>{stream.quality === 'best' ? 'BEST AVAILABLE' : stream.quality}</strong></div><div><span>RESOLUTION</span><strong>{stream.session?.resolution || '—'}</strong></div><div><span>BITRATE</span><strong>{stream.session?.bitrate ? `${Math.round(stream.session.bitrate / 1000)} kb/s` : '—'}</strong></div></div>
-      <div className="recording-info-row"><span className={recording ? 'recording-state' : ''}><i/>{recording ? `${stream.session.state} · ${duration(stream.session.duration)}` : 'No active recording'}</span><span>{recording ? bytes(stream.session.file_size) : ''}</span></div>
-      {(stream.availability?.error || stream.preview?.error) && <div className="source-error" title={stream.availability?.error || stream.preview?.error}><AlertTriangle size={12}/>{stream.preview?.error || stream.availability.error}</div>}
-      <div className="stream-actions">
-        {recording ? <button className="action-button stop" onClick={() => onAction('stop')} disabled={busy}><Square size={13}/>Stop</button> : <button className="action-button record" onClick={() => onAction('record')} disabled={busy}><span className="rec-dot"/>Record</button>}
-        <button className="action-button" onClick={onOpen}><MonitorPlay size={14}/>Open player</button>
-        <button className="action-icon" onClick={onEdit} title="Configure"><SlidersHorizontal size={14}/></button>
-      </div>
-      {preview && <button className="preview-stop-link" onClick={onStopPreview}>Close live preview</button>}
-      {playback && <button className="preview-stop-link" onClick={onStopPlayback}>Close time-shift buffer</button>}
-    </div>
-  </article>
-}
-
-function StreamDetails({ stream, system, onClose, onAction, onStopPreview, onStopPlayback, onEdit, onRemove }: any) {
-  const recording = stream.session && !['completed', 'error'].includes(stream.session.state)
-  const playback: PlaybackSession | null = stream.timeshift || null
-  const preview = stream.preview && ['starting', 'playing', 'reconnecting'].includes(stream.preview.state)
-  const [busy, setBusy] = useState(false)
-  async function action(name: string) {
-    setBusy(true)
-    try { await onAction(stream, name) } finally { setBusy(false) }
+  const viewTitles: Record<NavSection, { title: string; subtitle: string }> = {
+    overview: {
+      title: 'Control Room',
+      subtitle: 'Live capture status, channel matrix, and system throughput',
+    },
+    monitors: {
+      title: 'Live Monitors',
+      subtitle: 'Multi-view independent HLS monitoring wall',
+    },
+    recordings: {
+      title: 'Recordings',
+      subtitle: 'Active FFmpeg pipelines and recorded archive files',
+    },
+    library: {
+      title: 'Playback Library',
+      subtitle: 'On-demand review with automatic resume positions',
+    },
+    streams: {
+      title: 'Stream Manager',
+      subtitle: 'Configure sources, containers, monitoring, and auto-record rules',
+    },
+    browser: {
+      title: 'Site Browser',
+      subtitle: 'Launch channels in your native browser and register new feeds',
+    },
+    logs: {
+      title: 'Activity Log',
+      subtitle: 'Chronological operational events and diagnostics trail',
+    },
+    settings: {
+      title: 'Settings & Diagnostics',
+      subtitle: 'Storage quotas, FFmpeg pipeline parameters, and engine health',
+    },
   }
-  return <div className="detail-scrim" onMouseDown={event => event.target === event.currentTarget && onClose()}>
-    <section className="detail-window">
-      <header className="detail-header"><div><div className="kicker">SOURCE DETAIL / {String(stream.id).padStart(3, '0')}</div><h2>{stream.name}</h2><span>{stream.url}</span></div><div className="detail-head-actions"><State value={stream.availability?.state || 'unknown'}/><button className="icon-button" title="Close details" onClick={onClose}><X size={18}/></button></div></header>
-      <div className="detail-layout">
-        <div className="detail-primary">
-          {playback?.url ? <TimeShiftPlayer src={playback.url} state={playback.state} error={playback.error} bufferMinutes={playback.buffer_minutes} onClose={() => onStopPlayback(stream)}/> : preview ? <div className="detail-preview"><VideoPreview src={stream.preview.url} mutedByDefault={false}/><div className="detail-preview-label"><span className="live-mark on"><i/>LIVE PREVIEW</span><button className="button compact" onClick={() => onStopPreview(stream)}>Stop preview</button></div></div> : <div className="detail-placeholder"><span><MonitorPlay size={28}/></span><strong>{stream.preview?.state === 'error' ? 'Preview could not start' : 'Live monitor is ready'}</strong><small>{stream.preview?.error || 'Open an independent preview, or start time-shift playback while your recording continues.'}</small><div><button className="button secondary" onClick={() => void action('preview')} disabled={busy}><Play size={14}/>{stream.preview?.state === 'error' ? 'Retry preview' : 'Start preview'}</button><button className="button primary" onClick={() => void action('timeshift')} disabled={busy}><Clock3 size={14}/>Open time-shift player</button></div></div>}
-          <div className="detail-transport"><div><span className="kicker">RECORDING PIPELINE</span><strong>{recording ? 'Capturing source' : 'Not recording'}</strong></div>{recording ? <button className="button stop-button" onClick={() => void action('stop')} disabled={busy}><Square size={13}/>Stop recording</button> : <button className="button record-button" onClick={() => void action('record')} disabled={busy}><span className="rec-dot"/>Start recording</button>}</div>
-          <div className="detail-tiles"><DetailTile icon={<Clock3 size={15}/>} label="ELAPSED" value={recording ? duration(stream.session.duration) : '—'}/><DetailTile icon={<Gauge size={15}/>} label="BITRATE" value={stream.session?.bitrate ? `${Math.round(stream.session.bitrate / 1000)} kb/s` : '—'}/><DetailTile icon={<MonitorPlay size={15}/>} label="VIDEO MODE" value={stream.session?.resolution || 'Awaiting probe'}/><DetailTile icon={<HardDrive size={15}/>} label="WRITTEN" value={bytes(stream.session?.file_size || 0)}/><DetailTile icon={<Network size={15}/>} label="HOST NETWORK" value={`${bytes(system?.network_bps || 0)}/s`}/></div>
+
+  const diskUsedPct =
+    system.disk.total > 0
+      ? Math.min(100, Math.round(((system.disk.total - system.disk.free) / system.disk.total) * 100))
+      : 0
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[#090c11] text-[#e6edf5]">
+      {/* Mobile sidebar backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-[244px] shrink-0 flex-col border-r border-[#222c3a] bg-[#0c1017] transition-transform duration-150 lg:static lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Brand Header */}
+        <div className="flex h-14 items-center justify-between border-b border-[#222c3a] px-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-7 w-7 items-center justify-center rounded border border-[#00d4b8]/40 bg-[#00d4b8]/10 text-[#00d4b8]">
+              <Monitor className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="font-display text-sm font-bold tracking-tight text-white">
+                StreamX Studio
+              </div>
+              <div className="text-[10px] text-[#7c8da3]">
+                {isTauriRuntime() ? 'Rust · Tauri Desktop' : 'Studio Control Desk'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="rounded p-1 text-[#7c8da3] hover:text-white lg:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
-        <aside className="detail-rail">
-          <div className="rail-panel"><div className="rail-title"><span>STREAM HEALTH</span><Activity size={14}/></div><div className="rail-row"><span>Availability</span><State value={stream.availability?.state || 'unknown'}/></div><div className="rail-row"><span>Recording</span><State value={recording ? stream.session.state : 'stopped'}/></div><div className="rail-row"><span>Playback</span><State value={playback?.state || 'closed'}/></div><div className="rail-row"><span>Selected quality</span><strong>{stream.quality}</strong></div><div className="rail-row"><span>Container</span><strong>{stream.container.toUpperCase()}</strong></div><div className="available-qualities"><span>AVAILABLE QUALITIES</span><strong>{stream.availability?.qualities?.join(' · ') || 'Not checked yet'}</strong></div><button className="button secondary full-width" onClick={() => void action('probe')} disabled={busy}><RefreshCw size={14}/>Check compatibility</button></div>
-          <div className="rail-panel"><div className="rail-title"><span>PROCESS CONTROLS</span><SlidersHorizontal size={14}/></div><p>Recording and playback use independent acquisition sessions. Player controls never pause, seek, or restart the recording process.</p><button className="button secondary full-width" onClick={onEdit}><SlidersHorizontal size={14}/>Configure source</button><button className="text-danger" onClick={onRemove}><Trash2 size={14}/>Remove source</button></div>
-          {stream.session?.path && <div className="rail-panel"><div className="rail-title"><span>RECORDING FILE</span><FolderOpen size={14}/></div><p className="path-preview">{stream.session.path}</p><button className="button secondary full-width" onClick={() => window.streamx?.openPath(stream.session.path)}><FolderOpen size={14}/>Open recording folder</button></div>}
-        </aside>
+
+        {/* Navigation */}
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+          {navGroups.map((group) => (
+            <div key={group.label}>
+              <div className="mb-1.5 px-2.5 text-[11px] font-medium text-[#5e7087]">
+                {group.label}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon
+                  const active = nav === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setNav(item.id)
+                        setMobileMenuOpen(false)
+                      }}
+                      className={`flex w-full items-center justify-between rounded px-2.5 py-2 text-left text-[13px] font-medium transition-colors ${
+                        active
+                          ? 'bg-[#16202e] text-white'
+                          : 'text-[#9aa8bc] hover:bg-[#121923] hover:text-[#e6edf5]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon
+                          className={`h-4 w-4 ${active ? 'text-[#00d4b8]' : 'text-[#6c7d94]'}`}
+                        />
+                        {item.label}
+                      </span>
+                      {typeof item.count === 'number' && item.count > 0 && (
+                        <span
+                          className={`font-mono text-[11px] tabular-nums ${
+                            item.id === 'recordings'
+                              ? 'text-[#f43f5e] font-semibold'
+                              : active
+                                ? 'text-[#00d4b8]'
+                                : 'text-[#64748b]'
+                          }`}
+                        >
+                          {item.count}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        {/* Bottom Real Hardware Telemetry Readout */}
+        <div className="border-t border-[#222c3a] bg-[#0a0d13] px-4 py-3 text-[11px]">
+          <div className="mb-2 flex items-center justify-between text-[#7c8da3]">
+            <span className="font-medium">System Resources</span>
+            {system.disk.low && (
+              <span className="font-medium text-[#f59e0b]">Low Disk</span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[#6c7d94]">
+                <Cpu className="h-3 w-3" /> CPU
+              </span>
+              <span className="text-[#cbd5e1]">{system.cpu.toFixed(0)}%</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[#6c7d94]">
+                <Activity className="h-3 w-3" /> RAM
+              </span>
+              <span className="text-[#cbd5e1]">{system.ram.toFixed(0)}%</span>
+            </div>
+            <div className="flex items-center justify-between col-span-2">
+              <span className="inline-flex items-center gap-1 text-[#6c7d94]">
+                <Wifi className="h-3 w-3" /> I/O Rate
+              </span>
+              <span className="text-[#cbd5e1]">{formatRate(system.network_bps)}</span>
+            </div>
+            <div className="col-span-2 pt-1">
+              <div className="mb-1 flex items-center justify-between">
+                <span className="inline-flex items-center gap-1 text-[#6c7d94]">
+                  <HardDrive className="h-3 w-3" /> Disk Free
+                </span>
+                <span className={system.disk.low ? 'text-[#f59e0b]' : 'text-[#cbd5e1]'}>
+                  {formatBytes(system.disk.free)}
+                </span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-[#1b2431]">
+                <div
+                  className={`h-full transition-all ${
+                    system.disk.low ? 'bg-[#f59e0b]' : 'bg-[#00d4b8]'
+                  }`}
+                  style={{ width: `${diskUsedPct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Bar */}
+        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#222c3a] bg-[#0c1017] px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="rounded p-1.5 text-[#9aa8bc] hover:bg-[#161d27] hover:text-white lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate font-display text-base font-bold text-white">
+                {viewTitles[nav].title}
+              </h1>
+              <p className="hidden truncate text-xs text-[#7c8da3] sm:block">
+                {viewTitles[nav].subtitle}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {activeRecordingStreams.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setNav('recordings')}
+                className="inline-flex items-center gap-2 whitespace-nowrap rounded border border-[#f43f5e]/40 bg-[#f43f5e]/10 px-2.5 py-1.5 text-xs font-medium text-[#fda4af] hover:bg-[#f43f5e]/20"
+              >
+                <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                <span className="font-mono tabular-nums">{activeRecordingStreams.length}</span> REC
+              </button>
+            )}
+
+            {(nav === 'overview' || nav === 'streams' || nav === 'monitors') && streams.length > 0 && (
+              <button
+                type="button"
+                disabled={busyAction === 'probe-all'}
+                onClick={() => void handleProbeAll()}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white disabled:opacity-50"
+              >
+                {busyAction === 'probe-all' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <SearchCheck className="h-3.5 w-3.5" />
+                )}
+                Probe All
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void refreshAll(false)}
+              title="Refresh studio state"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[#2a3647] bg-[#161d27] text-[#9aa8bc] hover:text-white"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setEditorState({ open: true, editing: null })}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded bg-[#00d4b8] px-3.5 py-1.5 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Source
+            </button>
+          </div>
+        </header>
+
+        {/* Main Workspace Canvas */}
+        <main className="flex-1 overflow-y-auto p-5 lg:p-6">
+          {initialLoading ? (
+            <div className="flex h-64 flex-col items-center justify-center gap-2 text-sm text-[#7c8da3]">
+              <Loader2 className="h-6 w-6 animate-spin text-[#00d4b8]" />
+              <span>Initializing StreamX Studio…</span>
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[1440px] space-y-6">
+              {/* Low disk warning banner */}
+              {system.disk.low && (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-4 py-2.5 text-xs text-[#fcd34d]">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>
+                      Low free disk space on recording drive ({formatBytes(system.disk.free)}{' '}
+                      remaining). Free up space or adjust thresholds in Settings.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNav('settings')}
+                    className="shrink-0 font-medium underline hover:text-white"
+                  >
+                    Open Settings
+                  </button>
+                </div>
+              )}
+
+              {/* ==================== 1. CONTROL ROOM ==================== */}
+              {nav === 'overview' && (
+                <>
+                  {/* KPI Strip */}
+                  <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                      <div className="text-xs text-[#7c8da3]">Active Recordings</div>
+                      <div className="mt-2 flex items-baseline justify-between">
+                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                          {activeRecordingStreams.length}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                          / {settings?.max_recordings || '4'} limit
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                      <div className="text-xs text-[#7c8da3]">Configured Sources</div>
+                      <div className="mt-2 flex items-baseline justify-between">
+                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                          {streams.length}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-[#00d4b8]">
+                          {liveStreams.length} live
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                      <div className="text-xs text-[#7c8da3]">Archive Footprint</div>
+                      <div className="mt-2 flex items-baseline justify-between">
+                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                          {formatBytes(totalRecordingsBytes)}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                          {recordings.length} files
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-4">
+                      <div className="text-xs text-[#7c8da3]">Storage Available</div>
+                      <div className="mt-2 flex items-baseline justify-between">
+                        <span className="font-display text-2xl font-bold tabular-nums text-white">
+                          {formatBytes(system.disk.free)}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                          {formatRate(system.network_bps)}
+                        </span>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Active Capture Pipelines */}
+                  {activeRecordingStreams.length > 0 && (
+                    <section className="rounded-md border border-[#222c3a] bg-[#10151d]">
+                      <div className="flex items-center justify-between border-b border-[#222c3a] px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                          <h2 className="font-display text-sm font-semibold text-white">
+                            Active Capture Pipelines
+                          </h2>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums text-[#7c8da3]">
+                          {activeRecordingStreams.length} running
+                        </span>
+                      </div>
+                      <div className="divide-y divide-[#1b2330]">
+                        {activeRecordingStreams.map((stream) => (
+                          <div
+                            key={stream.id}
+                            className="flex flex-wrap items-center justify-between gap-4 px-4 py-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-sm font-semibold text-white">
+                                  {stream.name}
+                                </span>
+                                <span className="text-xs text-[#7c8da3]">
+                                  {stream.group_name} · {stream.container.toUpperCase()}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-[#64748b]">
+                                {stream.session?.path}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-5">
+                              <div className="text-right font-mono text-xs tabular-nums">
+                                <div className="text-white">
+                                  {formatDuration(stream.session?.duration || 0)}
+                                </div>
+                                <div className="text-[#7c8da3]">
+                                  {formatBytes(stream.session?.file_size || 0)}
+                                  {stream.session?.resolution
+                                    ? ` · ${stream.session.resolution}`
+                                    : ''}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openDetail(stream, 'preview')}
+                                  className="rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+                                >
+                                  Monitor
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyAction === `stop-${stream.id}`}
+                                  onClick={() => void handleStopRecord(stream)}
+                                  className="inline-flex items-center gap-1 rounded bg-[#f43f5e] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e11d48]"
+                                >
+                                  <Square className="h-3 w-3 fill-current" />
+                                  Stop
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
+                  {/* Source Deck */}
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        Channel Matrix
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                          <input
+                            type="text"
+                            value={streamSearch}
+                            onChange={(e) => setStreamSearch(e.target.value)}
+                            placeholder="Filter channels…"
+                            className="w-48 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+                        <select
+                          value={groupFilter}
+                          onChange={(e) => setGroupFilter(e.target.value)}
+                          className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1] focus:border-[#00d4b8] focus:outline-none"
+                        >
+                          {groups.map((g) => (
+                            <option key={g} value={g}>
+                              {g}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {filteredStreams.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-[#263242] bg-[#0e131b] px-6 py-14 text-center">
+                        <Radio className="h-7 w-7 text-[#475569]" />
+                        <h3 className="mt-3 font-display text-sm font-semibold text-white">
+                          {streams.length === 0
+                            ? 'No stream sources configured yet'
+                            : 'No channels match your current filter'}
+                        </h3>
+                        <p className="mt-1 max-w-md text-xs text-[#7c8da3]">
+                          Add a Stripchat room URL or direct HLS (.m3u8) feed to monitor live
+                          availability, preview, time-shift, and record in parallel.
+                        </p>
+                        {streams.length === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setEditorState({ open: true, editing: null })}
+                            className="mt-4 inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-3.5 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Add First Source
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {filteredStreams.map((stream) => {
+                          const recActive = isRecordingActiveState(stream.session?.state)
+                          const isLive = stream.availability.state === 'live'
+                          const isOffline = stream.availability.state === 'offline'
+                          return (
+                            <div
+                              key={stream.id}
+                              className="flex flex-col justify-between rounded-md border border-[#222c3a] bg-[#10151d] p-4 transition-colors hover:border-[#324156]"
+                            >
+                              <div>
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => openDetail(stream, 'preview')}
+                                      className="truncate text-left font-display text-sm font-semibold text-white hover:text-[#00d4b8]"
+                                    >
+                                      {stream.name}
+                                    </button>
+                                    <div className="mt-0.5 text-xs text-[#7c8da3]">
+                                      {stream.group_name} · {stream.quality} ·{' '}
+                                      {stream.container.toUpperCase()}
+                                      {stream.auto_record ? ' · Auto-Rec' : ''}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1.5 text-xs font-medium">
+                                    {recActive ? (
+                                      <span className="inline-flex items-center gap-1.5 text-[#fb7185]">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                        REC
+                                      </span>
+                                    ) : isLive ? (
+                                      <span className="inline-flex items-center gap-1.5 text-[#00d4b8]">
+                                        <span className="h-2 w-2 rounded-full bg-[#00d4b8]" />
+                                        Live
+                                      </span>
+                                    ) : isOffline ? (
+                                      <span className="text-[#64748b]">Offline</span>
+                                    ) : (
+                                      <span className="text-[#8b9bb0]">Idle</span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="mt-2 truncate font-mono text-[11px] text-[#5c6c82]">
+                                  {stream.url}
+                                </div>
+
+                                {recActive && stream.session && (
+                                  <div className="mt-3 flex items-center justify-between border-t border-[#1b2330] pt-2.5 font-mono text-xs tabular-nums text-[#cbd5e1]">
+                                    <span>{formatDuration(stream.session.duration)}</span>
+                                    <span>{formatBytes(stream.session.file_size)}</span>
+                                  </div>
+                                )}
+
+                                {!recActive && stream.availability.error && (
+                                  <div className="mt-2.5 truncate text-[11px] text-[#d97706]">
+                                    {stream.availability.error}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#1c2431] pt-3">
+                                <div className="flex items-center gap-1.5">
+                                  {recActive ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyAction === `stop-${stream.id}`}
+                                      onClick={() => void handleStopRecord(stream)}
+                                      className="inline-flex items-center gap-1 rounded bg-[#f43f5e] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e11d48]"
+                                    >
+                                      <Square className="h-3 w-3 fill-current" />
+                                      Stop
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busyAction === `rec-${stream.id}`}
+                                      onClick={() => void handleStartRecord(stream)}
+                                      className="inline-flex items-center gap-1 rounded border border-[#f43f5e]/45 bg-[#f43f5e]/12 px-2.5 py-1.5 text-xs font-medium text-[#fda4af] hover:bg-[#f43f5e] hover:text-white"
+                                    >
+                                      <Circle className="h-3 w-3 fill-current" />
+                                      Record
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => openDetail(stream, 'preview')}
+                                    className="inline-flex items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white"
+                                  >
+                                    <Tv className="h-3.5 w-3.5" />
+                                    Watch
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => openDetail(stream, 'timeshift')}
+                                    className="inline-flex items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white"
+                                    title="Time-Shift Playback"
+                                  >
+                                    <History className="h-3.5 w-3.5" />
+                                    Shift
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === `probe-${stream.id}`}
+                                    onClick={() => void handleProbe(stream)}
+                                    title="Check availability"
+                                    className="flex h-7 w-7 items-center justify-center rounded text-[#7c8da3] hover:bg-[#1a2230] hover:text-[#00d4b8]"
+                                  >
+                                    {busyAction === `probe-${stream.id}` ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <SearchCheck className="h-3.5 w-3.5" />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditorState({ open: true, editing: stream })
+                                    }
+                                    title="Edit source"
+                                    className="flex h-7 w-7 items-center justify-center rounded text-[#7c8da3] hover:bg-[#1a2230] hover:text-white"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+
+              {/* ==================== 2. LIVE MONITORS ==================== */}
+              {nav === 'monitors' && (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-[#8b9bb0]">
+                      {activePreviews.length} active monitor{activePreviews.length === 1 ? '' : 's'}{' '}
+                      · Previews run independently of FFmpeg recordings
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={groupFilter}
+                        onChange={(e) => setGroupFilter(e.target.value)}
+                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1]"
+                      >
+                        {groups.map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex rounded border border-[#222c3a] bg-[#10151d] p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setMonitorCols(2)}
+                          className={`rounded px-2.5 py-1 ${
+                            monitorCols === 2
+                              ? 'bg-[#1c2635] text-[#00d4b8] font-medium'
+                              : 'text-[#8b9bb0]'
+                          }`}
+                        >
+                          2× Grid
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMonitorCols(3)}
+                          className={`rounded px-2.5 py-1 ${
+                            monitorCols === 3
+                              ? 'bg-[#1c2635] text-[#00d4b8] font-medium'
+                              : 'text-[#8b9bb0]'
+                          }`}
+                        >
+                          3× Grid
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {filteredStreams.length === 0 ? (
+                    <div className="rounded-md border border-dashed border-[#263242] bg-[#0e131b] py-14 text-center text-xs text-[#7c8da3]">
+                      No channels configured. Add a stream source to monitor it here.
+                    </div>
+                  ) : (
+                    <div
+                      className={`grid grid-cols-1 gap-4 ${
+                        monitorCols === 3 ? 'md:grid-cols-2 xl:grid-cols-3' : 'lg:grid-cols-2'
+                      }`}
+                    >
+                      {filteredStreams.map((stream) => {
+                        const previewActive = Boolean(
+                          stream.preview &&
+                            (stream.preview.state === 'playing' ||
+                              stream.preview.state === 'starting')
+                        )
+                        const recActive = isRecordingActiveState(stream.session?.state)
+                        return (
+                          <div
+                            key={stream.id}
+                            className="overflow-hidden rounded-md border border-[#222c3a] bg-[#10151d]"
+                          >
+                            <div className="flex items-center justify-between gap-2 border-b border-[#1d2633] px-3.5 py-2.5">
+                              <div className="min-w-0">
+                                <div className="truncate font-display text-xs font-semibold text-white">
+                                  {stream.name}
+                                </div>
+                                <div className="text-[11px] text-[#7c8da3]">
+                                  {stream.group_name} · {stream.quality}
+                                  {recActive && stream.session
+                                    ? ` · REC ${formatDuration(stream.session.duration)}`
+                                    : ''}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {previewActive ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleStopPreview(stream)}
+                                    className="rounded border border-[#2a3647] bg-[#161d27] px-2 py-1 text-[11px] text-[#cbd5e1] hover:text-[#fda4af]"
+                                  >
+                                    Stop Feed
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === `preview-${stream.id}`}
+                                    onClick={() => void handleStartPreview(stream)}
+                                    className="rounded bg-[#00d4b8] px-2.5 py-1 text-[11px] font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                                  >
+                                    Start Feed
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openDetail(stream, 'timeshift')}
+                                  className="rounded border border-[#2a3647] bg-[#161d27] px-2 py-1 text-[11px] text-[#cbd5e1] hover:text-white"
+                                >
+                                  Time-Shift
+                                </button>
+                              </div>
+                            </div>
+                            <div className="p-2.5">
+                              <VideoPreview
+                                src={stream.preview?.url || ''}
+                                active={previewActive}
+                                muted
+                                compact
+                                errorText={stream.preview?.error}
+                                onRetry={() => void handleStartPreview(stream)}
+                              />
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* ==================== 3. RECORDINGS ==================== */}
+              {nav === 'recordings' && (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                        <input
+                          type="text"
+                          value={recSearch}
+                          onChange={(e) => setRecSearch(e.target.value)}
+                          placeholder="Search recordings…"
+                          className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                        />
+                      </div>
+                      <input
+                        type="date"
+                        value={recDateFilter}
+                        onChange={(e) => setRecDateFilter(e.target.value)}
+                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1] focus:border-[#00d4b8] focus:outline-none"
+                      />
+                      {recDateFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setRecDateFilter('')}
+                          className="text-xs text-[#7c8da3] hover:text-white"
+                        >
+                          Clear date
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-3 text-xs text-[#7c8da3]">
+                      <span className="font-mono tabular-nums">
+                        {filteredRecordings.length} items · {formatBytes(totalRecordingsBytes)}
+                      </span>
+                      {isTauriRuntime() && settings?.recording_dir && (
+                        <button
+                          type="button"
+                          onClick={() => void openPath(settings.recording_dir)}
+                          className="inline-flex items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          Open Folder
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#222c3a] bg-[#0d1219] text-[#7c8da3]">
+                        <tr>
+                          <th className="px-4 py-3 font-medium">Channel</th>
+                          <th className="px-4 py-3 font-medium">Status</th>
+                          <th className="px-4 py-3 font-medium">Started</th>
+                          <th className="px-4 py-3 font-medium">Format</th>
+                          <th className="px-4 py-3 font-medium text-right">Size</th>
+                          <th className="px-4 py-3 font-medium text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1b2330]">
+                        {filteredRecordings.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-12 text-center text-[#7c8da3]">
+                              No recordings found.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredRecordings.map((rec) => {
+                            const active = isRecordingActiveState(rec.status)
+                            return (
+                              <tr key={rec.id} className="hover:bg-[#141b25]">
+                                <td className="px-4 py-3">
+                                  <div className="font-medium text-white">{rec.stream_name}</div>
+                                  <div className="max-w-xs truncate font-mono text-[11px] text-[#5c6c82]">
+                                    {rec.path}
+                                  </div>
+                                  {rec.error && (
+                                    <div className="mt-0.5 max-w-md truncate text-[11px] text-[#f59e0b]">
+                                      {rec.error}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3">
+                                  {active ? (
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185] capitalize">
+                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                      {rec.status}
+                                      {rec.progress
+                                        ? ` · ${formatDuration(rec.progress.duration)}`
+                                        : ''}
+                                    </span>
+                                  ) : rec.status === 'completed' ? (
+                                    <span className="text-[#00d4b8]">Completed</span>
+                                  ) : rec.status === 'interrupted' ? (
+                                    <span className="text-[#f59e0b]">Recovered</span>
+                                  ) : (
+                                    <span className="text-[#f43f5e] capitalize">{rec.status}</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 font-mono tabular-nums text-[#9aa8bc]">
+                                  {formatDateTime(rec.started_at)}
+                                </td>
+                                <td className="px-4 py-3 font-mono uppercase text-[#9aa8bc]">
+                                  {rec.format}
+                                </td>
+                                <td className="px-4 py-3 text-right font-mono tabular-nums text-[#e6edf5]">
+                                  {formatBytes(rec.file_size)}
+                                </td>
+                                <td className="px-4 py-3 text-right">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {!active && rec.exists && rec.file_size > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPlayingRec(rec)}
+                                        className="inline-flex items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1 text-xs text-[#cbd5e1] hover:border-[#00d4b8] hover:text-white"
+                                      >
+                                        <Play className="h-3 w-3" />
+                                        Play
+                                      </button>
+                                    )}
+                                    {isTauriRuntime() && rec.exists && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void openPath(rec.path)}
+                                        title="Open file in system player"
+                                        className="rounded border border-[#2a3647] bg-[#161d27] p-1.5 text-[#9aa8bc] hover:text-white"
+                                      >
+                                        <FolderOpen className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                    {!active && (
+                                      <button
+                                        type="button"
+                                        onClick={() => requestDeleteRecording(rec)}
+                                        title="Delete recording"
+                                        className="rounded border border-[#2a3647] bg-[#161d27] p-1.5 text-[#9aa8bc] hover:border-[#f43f5e]/50 hover:text-[#fda4af]"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            )
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+
+              {/* ==================== 4. PLAYBACK LIBRARY ==================== */}
+              {nav === 'library' && (
+                <section className="space-y-6">
+                  {continueWatching.length > 0 && (
+                    <div className="space-y-3">
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        Continue Watching
+                      </h2>
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {continueWatching.map((rec) => {
+                          const entry = resumeMap[rec.id]
+                          const pct =
+                            entry && entry.duration > 0
+                              ? Math.min(100, Math.round((entry.time / entry.duration) * 100))
+                              : 0
+                          return (
+                            <div
+                              key={rec.id}
+                              onClick={() => setPlayingRec(rec)}
+                              className="cursor-pointer rounded-md border border-[#222c3a] bg-[#10151d] p-4 transition-colors hover:border-[#00d4b8]/60"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-display text-sm font-semibold text-white">
+                                  {rec.stream_name}
+                                </span>
+                                <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[#00d4b8]">
+                                  <Clock className="h-3 w-3" />
+                                  {formatDuration(entry?.time || 0)}
+                                </span>
+                              </div>
+                              <div className="mt-1 text-xs text-[#7c8da3]">
+                                {rec.format.toUpperCase()} · {formatBytes(rec.file_size)} ·{' '}
+                                {formatDateTime(rec.started_at)}
+                              </div>
+                              <div className="mt-3 h-1 w-full overflow-hidden rounded-full bg-[#1e2736]">
+                                <div
+                                  className="h-full bg-[#00d4b8]"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        All Playable Recordings ({playableRecordings.length})
+                      </h2>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                        <input
+                          type="text"
+                          value={recSearch}
+                          onChange={(e) => setRecSearch(e.target.value)}
+                          placeholder="Search library…"
+                          className="w-52 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {playableRecordings.length === 0 ? (
+                      <div className="rounded-md border border-dashed border-[#263242] bg-[#0e131b] py-14 text-center">
+                        <ListVideo className="mx-auto h-7 w-7 text-[#475569]" />
+                        <p className="mt-3 text-xs text-[#7c8da3]">
+                          Completed recordings will appear here ready for instant playback and
+                          resume tracking.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                        {playableRecordings.map((rec) => (
+                          <div
+                            key={rec.id}
+                            className="overflow-hidden rounded-md border border-[#222c3a] bg-[#10151d]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setPlayingRec(rec)}
+                              className="group relative flex aspect-video w-full items-center justify-center bg-[#070a0f]"
+                            >
+                              <div className="flex h-11 w-11 items-center justify-center rounded-full border border-[#2a3647] bg-[#10151d]/90 text-[#00d4b8] transition-transform group-hover:scale-105 group-hover:border-[#00d4b8]">
+                                <Play className="h-5 w-5 fill-current pl-0.5" />
+                              </div>
+                              <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#cbd5e1]">
+                                {rec.format} · {formatBytes(rec.file_size)}
+                              </span>
+                            </button>
+                            <div className="flex items-center justify-between gap-2 px-3.5 py-3">
+                              <div className="min-w-0">
+                                <div className="truncate font-display text-sm font-semibold text-white">
+                                  {rec.stream_name}
+                                </div>
+                                <div className="text-[11px] text-[#7c8da3]">
+                                  {formatDateTime(rec.started_at)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteRecording(rec)}
+                                title="Delete recording"
+                                className="rounded p-1.5 text-[#7c8da3] hover:bg-[#1a2230] hover:text-[#fda4af]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* ==================== 5. STREAM MANAGER ==================== */}
+              {nav === 'streams' && (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                        <input
+                          type="text"
+                          value={streamSearch}
+                          onChange={(e) => setStreamSearch(e.target.value)}
+                          placeholder="Search streams…"
+                          className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                        />
+                      </div>
+                      <select
+                        value={groupFilter}
+                        onChange={(e) => setGroupFilter(e.target.value)}
+                        className="rounded border border-[#222c3a] bg-[#10151d] px-2.5 py-1.5 text-xs text-[#cbd5e1]"
+                      >
+                        {groups.map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <span className="font-mono text-xs tabular-nums text-[#7c8da3]">
+                      {filteredStreams.length} source{filteredStreams.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-md border border-[#222c3a] bg-[#10151d]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#222c3a] bg-[#0d1219] text-[#7c8da3]">
+                        <tr>
+                          <th className="px-4 py-3 font-medium">Source</th>
+                          <th className="px-4 py-3 font-medium">Group</th>
+                          <th className="px-4 py-3 font-medium">Profile</th>
+                          <th className="px-4 py-3 font-medium">Automation</th>
+                          <th className="px-4 py-3 font-medium">Status</th>
+                          <th className="px-4 py-3 font-medium text-right">Controls</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1b2330]">
+                        {filteredStreams.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-12 text-center text-[#7c8da3]">
+                              No stream sources found.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredStreams.map((stream) => {
+                            const recActive = isRecordingActiveState(stream.session?.state)
+                            return (
+                              <tr key={stream.id} className="hover:bg-[#141b25]">
+                                <td className="px-4 py-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => openDetail(stream, 'preview')}
+                                    className="font-medium text-white hover:text-[#00d4b8]"
+                                  >
+                                    {stream.name}
+                                  </button>
+                                  <div className="max-w-sm truncate font-mono text-[11px] text-[#5c6c82]">
+                                    {stream.url}
+                                  </div>
+                                </td>
+                                <td className="px-4 py-3 text-[#9aa8bc]">{stream.group_name}</td>
+                                <td className="px-4 py-3 font-mono text-[#cbd5e1]">
+                                  {stream.quality} · {stream.container.toUpperCase()}
+                                </td>
+                                <td className="px-4 py-3 text-[#9aa8bc]">
+                                  {stream.monitor ? 'Monitored' : 'Manual'}
+                                  {stream.auto_record ? ' · Auto-Rec' : ''}
+                                </td>
+                                <td className="px-4 py-3">
+                                  {recActive ? (
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-[#fb7185]">
+                                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#f43f5e]" />
+                                      Recording
+                                    </span>
+                                  ) : stream.availability.state === 'live' ? (
+                                    <span className="text-[#00d4b8]">Live</span>
+                                  ) : stream.availability.state === 'offline' ? (
+                                    <span className="text-[#64748b]">Offline</span>
+                                  ) : (
+                                    <span className="text-[#8b9bb0]">Unknown</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 text-right">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {recActive ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleStopRecord(stream)}
+                                        className="rounded bg-[#f43f5e] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#e11d48]"
+                                      >
+                                        Stop
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleStartRecord(stream)}
+                                        className="rounded border border-[#f43f5e]/40 bg-[#f43f5e]/10 px-2 py-1 text-[11px] font-medium text-[#fda4af] hover:bg-[#f43f5e] hover:text-white"
+                                      >
+                                        Record
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleProbe(stream)}
+                                      title="Probe"
+                                      className="rounded border border-[#2a3647] bg-[#161d27] p-1.5 text-[#9aa8bc] hover:text-[#00d4b8]"
+                                    >
+                                      <SearchCheck className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditorState({ open: true, editing: stream })
+                                      }
+                                      title="Edit"
+                                      className="rounded border border-[#2a3647] bg-[#161d27] p-1.5 text-[#9aa8bc] hover:text-white"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={recActive}
+                                      onClick={() => requestDeleteStream(stream)}
+                                      title="Remove"
+                                      className="rounded border border-[#2a3647] bg-[#161d27] p-1.5 text-[#9aa8bc] hover:text-[#fda4af] disabled:opacity-40"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            )
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+
+              {/* ==================== 6. SITE BROWSER ==================== */}
+              {nav === 'browser' && (
+                <section className="max-w-3xl space-y-5">
+                  <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-5 space-y-4">
+                    <div>
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        Native Browser Launcher &amp; Quick Import
+                      </h2>
+                      <p className="mt-1 text-xs text-[#7c8da3]">
+                        Open streaming sites directly in your system browser to browse channels,
+                        then register any channel or HLS URL in StreamX Studio with one click.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="url"
+                        value={browserUrl}
+                        onChange={(e) => setBrowserUrl(e.target.value)}
+                        placeholder="https://stripchat.com/..."
+                        className="flex-1 rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white placeholder-[#546378] focus:border-[#00d4b8] focus:outline-none"
+                      />
+                      {isTauriRuntime() ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenInOsBrowser(browserUrl)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded bg-[#00d4b8] px-3.5 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Open in Browser
+                        </button>
+                      ) : (
+                        <a
+                          href={/^https?:\/\//i.test(browserUrl) ? browserUrl : '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center gap-1.5 rounded bg-[#00d4b8] px-3.5 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Open in Browser
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditorState({ open: true, editing: null, prefillUrl: browserUrl })
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-3.5 py-2 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8]"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add as Source
+                      </button>
+                    </div>
+                  </div>
+
+                  {streams.length > 0 && (
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d]">
+                      <div className="border-b border-[#222c3a] px-4 py-3 text-xs font-semibold text-white">
+                        Saved Source Bookmarks
+                      </div>
+                      <div className="divide-y divide-[#1b2330]">
+                        {streams.map((s) => (
+                          <div
+                            key={s.id}
+                            className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-white">{s.name}</div>
+                              <div className="truncate font-mono text-[11px] text-[#64748b]">
+                                {s.url}
+                              </div>
+                            </div>
+                            {isTauriRuntime() ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenInOsBrowser(s.url)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1 text-xs text-[#cbd5e1] hover:text-white"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Launch
+                              </button>
+                            ) : (
+                              <a
+                                href={s.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-[#2a3647] bg-[#161d27] px-2.5 py-1 text-xs text-[#cbd5e1] hover:text-white"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Launch
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* ==================== 7. ACTIVITY LOG ==================== */}
+              {nav === 'logs' && (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#5c6c82]" />
+                        <input
+                          type="text"
+                          value={logSearch}
+                          onChange={(e) => setLogSearch(e.target.value)}
+                          placeholder="Filter log messages…"
+                          className="w-56 rounded border border-[#222c3a] bg-[#10151d] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5c6c82] focus:border-[#00d4b8] focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex rounded border border-[#222c3a] bg-[#10151d] p-0.5 text-xs">
+                        {(['all', 'info', 'warning', 'error'] as const).map((lvl) => (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => setLogLevelFilter(lvl)}
+                            className={`rounded px-2.5 py-1 capitalize ${
+                              logLevelFilter === lvl
+                                ? 'bg-[#1c2635] text-[#00d4b8] font-medium'
+                                : 'text-[#8b9bb0] hover:text-white'
+                            }`}
+                          >
+                            {lvl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void listLogs().then(setLogs)}
+                      className="inline-flex items-center gap-1.5 rounded border border-[#2a3647] bg-[#161d27] px-3 py-1.5 text-xs text-[#cbd5e1] hover:text-white"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Refresh
+                    </button>
+                  </div>
+
+                  <div className="overflow-hidden rounded-md border border-[#222c3a] bg-[#0c1017]">
+                    <div className="divide-y divide-[#18202c] font-mono text-xs">
+                      {filteredLogs.length === 0 ? (
+                        <div className="px-4 py-10 text-center font-sans text-[#7c8da3]">
+                          No log entries match your filter.
+                        </div>
+                      ) : (
+                        filteredLogs.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-baseline sm:gap-4"
+                          >
+                            <span className="shrink-0 tabular-nums text-[#5c6c82]">
+                              {formatDateTime(entry.at)}
+                            </span>
+                            <span
+                              className={`w-16 shrink-0 uppercase font-semibold ${
+                                entry.level === 'error'
+                                  ? 'text-[#f43f5e]'
+                                  : entry.level === 'warning'
+                                    ? 'text-[#f59e0b]'
+                                    : 'text-[#00d4b8]'
+                              }`}
+                            >
+                              {entry.level}
+                            </span>
+                            <span className="min-w-0 break-words text-[#cbd5e1]">
+                              {entry.message}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {/* ==================== 8. SETTINGS & DIAGNOSTICS ==================== */}
+              {nav === 'settings' && settingsDraft && (
+                <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
+                  <form
+                    onSubmit={handleSaveSettings}
+                    className="space-y-6 xl:col-span-2"
+                  >
+                    {/* Recording Pipeline Settings */}
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-5 space-y-4">
+                      <div className="flex items-center gap-2 border-b border-[#1d2633] pb-3">
+                        <SlidersHorizontal className="h-4 w-4 text-[#00d4b8]" />
+                        <h2 className="font-display text-sm font-semibold text-white">
+                          Recording &amp; Monitoring Pipeline
+                        </h2>
+                      </div>
+
+                      <div>
+                        <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                          Recording Output Directory
+                        </label>
+                        <input
+                          type="text"
+                          value={settingsDraft.recording_dir}
+                          onChange={(e) =>
+                            setSettingsDraft({ ...settingsDraft, recording_dir: e.target.value })
+                          }
+                          className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Max Concurrent Recordings
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={32}
+                            value={settingsDraft.max_recordings}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                max_recordings: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Reconnect Delay (seconds)
+                          </label>
+                          <input
+                            type="number"
+                            min={3}
+                            max={300}
+                            value={settingsDraft.retry_seconds}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                retry_seconds: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Monitor Interval (seconds)
+                          </label>
+                          <input
+                            type="number"
+                            min={10}
+                            max={600}
+                            value={settingsDraft.monitor_seconds}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                monitor_seconds: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Segment Split (minutes, 0 = off)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={720}
+                            value={settingsDraft.segment_minutes}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                segment_minutes: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Low Disk Alert Threshold (GB)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={500}
+                            value={settingsDraft.low_disk_gb}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                low_disk_gb: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Preview & Time-Shift Settings */}
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-5 space-y-4">
+                      <div className="flex items-center gap-2 border-b border-[#1d2633] pb-3">
+                        <History className="h-4 w-4 text-[#00d4b8]" />
+                        <h2 className="font-display text-sm font-semibold text-white">
+                          Live Preview &amp; Time-Shift Buffer
+                        </h2>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Buffer Window (minutes)
+                          </label>
+                          <input
+                            type="number"
+                            min={5}
+                            max={360}
+                            value={settingsDraft.timeshift_buffer_minutes}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                timeshift_buffer_minutes: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Max Buffer Storage (GB)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={settingsDraft.timeshift_max_storage_gb}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                timeshift_max_storage_gb: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-[#a8b6c9]">
+                            Minimum Free Disk (GB)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={500}
+                            value={settingsDraft.timeshift_min_free_gb}
+                            onChange={(e) =>
+                              setSettingsDraft({
+                                ...settingsDraft,
+                                timeshift_min_free_gb: e.target.value,
+                              })
+                            }
+                            className="w-full rounded border border-[#263242] bg-[#0b0f15] px-3 py-2 font-mono text-xs text-white focus:border-[#00d4b8] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex cursor-pointer items-center gap-3 rounded border border-[#222c3a] bg-[#0c1017] p-3">
+                        <input
+                          type="checkbox"
+                          checked={settingsDraft.preview_transcode !== 'false'}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              preview_transcode: e.target.checked ? 'true' : 'false',
+                            })
+                          }
+                          className="h-4 w-4 accent-[#00d4b8]"
+                        />
+                        <div>
+                          <div className="text-xs font-medium text-white">
+                            Transcode non-HLS preview feeds to H.264 / AAC
+                          </div>
+                          <div className="text-[11px] text-[#7c8da3]">
+                            Ensures browser compatibility for exotic codecs (Stripchat streams
+                            always use zero-CPU direct HLS proxy)
+                          </div>
+                        </div>
+                      </label>
+
+                      <div className="flex justify-end pt-2">
+                        <button
+                          type="submit"
+                          disabled={busyAction === 'save-settings'}
+                          className="inline-flex items-center gap-1.5 rounded bg-[#00d4b8] px-4 py-2 text-xs font-semibold text-[#051412] hover:bg-[#19e6cb] disabled:opacity-60"
+                        >
+                          {busyAction === 'save-settings' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Save className="h-3.5 w-3.5" />
+                          )}
+                          Save Settings
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  {/* Runtime Diagnostics Column */}
+                  <div className="space-y-4">
+                    <div className="rounded-md border border-[#222c3a] bg-[#10151d] p-5 space-y-3">
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        Engine Diagnostics
+                      </h2>
+                      <dl className="divide-y divide-[#1b2330] text-xs">
+                        <div className="py-2.5">
+                          <dt className="text-[#7c8da3]">Runtime</dt>
+                          <dd className="mt-0.5 font-mono text-[#e6edf5]">
+                            {diagnostics?.runtime || 'Detecting…'}
+                          </dd>
+                        </div>
+                        <div className="py-2.5 flex items-center justify-between">
+                          <dt className="text-[#7c8da3]">Native Resolver</dt>
+                          <dd className="font-mono text-[#00d4b8]">
+                            {health?.streamlink.version || 'Active'}
+                          </dd>
+                        </div>
+                        <div className="py-2.5 flex items-center justify-between">
+                          <dt className="text-[#7c8da3]">FFmpeg</dt>
+                          <dd
+                            className={`font-mono ${
+                              health?.ffmpeg ? 'text-[#00d4b8]' : 'text-[#f43f5e]'
+                            }`}
+                          >
+                            {health?.ffmpeg ? 'Available' : 'Missing'}
+                          </dd>
+                        </div>
+                        <div className="py-2.5 flex items-center justify-between">
+                          <dt className="text-[#7c8da3]">FFprobe</dt>
+                          <dd
+                            className={`font-mono ${
+                              health?.ffprobe ? 'text-[#00d4b8]' : 'text-[#f59e0b]'
+                            }`}
+                          >
+                            {health?.ffprobe ? 'Available' : 'Missing'}
+                          </dd>
+                        </div>
+                        <div className="py-2.5">
+                          <dt className="text-[#7c8da3]">State Database</dt>
+                          <dd className="mt-0.5 break-all font-mono text-[11px] text-[#9aa8bc]">
+                            {diagnostics?.database || '—'}
+                          </dd>
+                        </div>
+                        <div className="py-2.5">
+                          <dt className="text-[#7c8da3]">Recording Folder</dt>
+                          <dd className="mt-0.5 break-all font-mono text-[11px] text-[#9aa8bc]">
+                            {diagnostics?.recording_dir || '—'}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </main>
       </div>
-    </section>
-  </div>
-}
-function DetailTile({ icon, label, value }: { icon: ReactNode; label: string; value: string }) { return <div className="detail-tile"><span>{icon}{label}</span><strong>{value}</strong></div> }
 
-function ManagerPage({ streams, query, setQuery, onAdd, onEdit, onRemove, onOpen }: any) {
-  return <>
-    <SectionHeading kicker="SOURCE CONFIGURATION" title="Stream manager" subtitle="Organize sources, quality preferences, monitoring, and automatic recording." actions={<button className="button primary" onClick={onAdd}><Plus size={15}/>Add source</button>}/>
-    <div className="panel manager-panel"><div className="panel-toolbar"><SearchBox value={query} onChange={setQuery} placeholder="Search name, group, or URL"/><span className="panel-count">{streams.length} SOURCES</span></div>
-      <div className="manager-table"><div className="manager-head"><span>SOURCE</span><span>GROUP</span><span>QUALITY</span><span>FORMAT</span><span>MONITOR</span><span>AUTO REC</span><span>ACTIONS</span></div>{streams.map((stream: Stream) => <div className="manager-row" key={stream.id}><button className="managed-source" onClick={() => onOpen(stream.id)}><span className="source-glyph"><Radio size={14}/></span><span><strong>{stream.name}</strong><small>{stream.url}</small></span></button><span>{stream.group_name || 'General'}</span><span>{stream.quality}</span><span>{stream.container.toUpperCase()}</span><State value={stream.availability?.state || 'unknown'}/><span>{stream.auto_record ? 'Enabled' : '—'}</span><span className="manager-actions"><button className="icon-button" onClick={() => onEdit(stream)} title="Edit"><SlidersHorizontal size={14}/></button><button className="icon-button danger" onClick={() => onRemove(stream)} title="Remove"><Trash2 size={14}/></button></span></div>)}{!streams.length && <div className="empty-table">No configured sources match this search.</div>}</div>
+      {/* Modals */}
+      {editorState.open && (
+        <StreamEditorModal
+          initial={editorState.editing}
+          prefillUrl={editorState.prefillUrl}
+          existingGroups={groups.filter((g) => g !== 'All')}
+          onSave={handleSaveStream}
+          onClose={() => setEditorState({ open: false })}
+        />
+      )}
+
+      {detailStream && detailState && (
+        <StreamDetailModal
+          stream={detailStream}
+          initialMode={detailState.mode}
+          busyAction={busyAction}
+          onClose={() => setDetailState(null)}
+          onStartRecord={(s) => void handleStartRecord(s)}
+          onStopRecord={(s) => void handleStopRecord(s)}
+          onStartPreview={(s) => void handleStartPreview(s)}
+          onStopPreview={(s) => void handleStopPreview(s)}
+          onStartTimeShift={(s) => void handleStartTimeShift(s)}
+          onStopTimeShift={(s) => void handleStopTimeShift(s)}
+          onProbe={(s) => void handleProbe(s)}
+          onEdit={(s) => setEditorState({ open: true, editing: s })}
+          onRequestDelete={requestDeleteStream}
+        />
+      )}
+
+      {playingRec && (
+        <RecordingPlayerModal
+          recording={playingRec}
+          onClose={() => setPlayingRec(null)}
+          onResumeUpdated={() => setResumeMap(loadResumeMap())}
+        />
+      )}
+
+      {confirmState && (
+        <ConfirmModal
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel={confirmState.confirmLabel}
+          busy={confirmBusy}
+          onCancel={() => setConfirmState(null)}
+          onConfirm={async () => {
+            setConfirmBusy(true)
+            try {
+              await confirmState.action()
+              setConfirmState(null)
+            } catch (err) {
+              pushToast('error', err instanceof Error ? err.message : 'Action failed.')
+            } finally {
+              setConfirmBusy(false)
+            }
+          }}
+        />
+      )}
+
+      {/* Toast Notifications */}
+      {toasts.length > 0 && (
+        <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`pointer-events-auto flex items-center gap-2 rounded-md border px-3.5 py-2.5 text-xs shadow-xl ${
+                t.kind === 'error'
+                  ? 'border-[#f43f5e]/40 bg-[#1a1015] text-[#fda4af]'
+                  : t.kind === 'success'
+                    ? 'border-[#00d4b8]/40 bg-[#0d1c1b] text-[#67f3de]'
+                    : 'border-[#2a3647] bg-[#141b25] text-[#e6edf5]'
+              }`}
+            >
+              {t.kind === 'error' ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{t.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
-  </>
-}
-
-function RecordingPage({ recordings, query, setQuery, positions, onPlay, onDelete, onOpen }: any) {
-  const [date, setDate] = useState('')
-  const filtered = recordings.filter((recording: Recording) => `${recording.stream_name} ${recording.path}`.toLowerCase().includes(query.toLowerCase()) && (!date || recording.started_at.slice(0, 10) === date))
-  const completeBytes = recordings.reduce((sum: number, recording: Recording) => sum + (recording.file_size || 0), 0)
-  return <>
-    <SectionHeading kicker="MEDIA OPERATIONS" title="Recordings" subtitle="Inspect active capture sessions, completed files, and finalization status."/>
-    <div className="library-summary"><div><span>FILES</span><strong>{recordings.length}</strong></div><div><span>STORAGE USED</span><strong>{bytes(completeBytes)}</strong></div><div><span>ACTIVE CAPTURE</span><strong>{recordings.filter((item: Recording) => item.progress).length}</strong></div></div>
-    <div className="panel library-panel"><div className="panel-toolbar"><SearchBox value={query} onChange={setQuery} placeholder="Search recordings or streams"/><label className="date-filter">DATE <input type="date" value={date} onChange={event => setDate(event.target.value)}/></label><span className="panel-count">{filtered.length} RESULTS</span></div><RecordingTable recordings={filtered} positions={positions} onPlay={onPlay} onDelete={onDelete} onOpen={onOpen}/></div>
-  </>
-}
-function PlaybackLibrary(props: any) {
-  const { recordings, query, setQuery, positions, onPlay, onDelete, onOpen } = props
-  const [date, setDate] = useState('')
-  const complete = recordings.filter((recording: Recording) => recording.status === 'completed' && recording.exists)
-  const filtered = complete.filter((recording: Recording) => `${recording.stream_name} ${recording.path}`.toLowerCase().includes(query.toLowerCase()) && (!date || recording.started_at.slice(0, 10) === date))
-  const resumable = complete.filter((recording: Recording) => positions[recording.id] > 0)
-  return <>
-    <SectionHeading kicker="ON-DEMAND PLAYBACK" title="Playback library" subtitle="Resume at your last position or open a completed capture in the media player."/>
-    {!!resumable.length && <div className="resume-strip"><div><div className="kicker">CONTINUE WATCHING</div><strong>{resumable.length} recording{resumable.length === 1 ? '' : 's'} ready to resume</strong></div>{resumable.slice(0, 3).map((recording: Recording) => <button key={recording.id} onClick={() => onPlay(recording)}><Play size={13}/>{recording.stream_name}<small>{duration(positions[recording.id])}</small></button>)}</div>}
-    <div className="panel library-panel"><div className="panel-toolbar"><SearchBox value={query} onChange={setQuery} placeholder="Search playback library"/><label className="date-filter">DATE <input type="date" value={date} onChange={event => setDate(event.target.value)}/></label><span className="panel-count">{filtered.length} COMPLETED</span></div><RecordingTable recordings={filtered} positions={positions} onPlay={onPlay} onDelete={onDelete} onOpen={onOpen}/></div>
-  </>
-}
-
-function RecordingTable({ recordings, positions, onPlay, onDelete, onOpen }: any) {
-  if (!recordings.length) return <div className="empty-table"><div className="empty-icon"><Film size={22}/></div><strong>No recordings here yet</strong><span>Recorded media will appear here after a capture is finalized.</span></div>
-  return <div className="recording-list">{recordings.map((recording: Recording) => {
-    const active = recording.progress && !['completed', 'error'].includes(recording.progress.state)
-    const resume = positions[recording.id] || 0
-    return <article className="recording-row" key={recording.id}>
-      <button className={`media-thumb ${active ? 'active' : ''}`} onClick={() => active ? onOpen(recording.path) : onPlay(recording)} title={active ? 'Open current recording file' : 'Play recording'}>{active ? <span className="rec-dot"/> : <FileVideo2 size={19}/>}</button>
-      <div className="recording-main"><div><strong>{recording.stream_name}</strong><State value={recording.status}/></div><small>{dateText(recording.started_at)} <i/> {recording.format.toUpperCase()} <i/> {recording.exists ? bytes(recording.file_size) : 'File unavailable'}</small>{active && <div className="recording-progress"><span style={{ width: `${Math.max(8, Math.min(100, (recording.progress?.duration || 0) / 3600 * 100))}%` }}/></div>}</div>
-      {resume > 0 && !active && <span className="resume-position">Resume {duration(resume)}</span>}
-      <div className="recording-actions">{active ? <button className="button compact" onClick={() => onOpen(recording.path)}><FolderOpen size={13}/>Open file</button> : <button className="button compact primary" onClick={() => onPlay(recording)} disabled={!recording.exists}><Play size={13}/>{resume > 0 ? 'Resume' : 'Play'}</button>}<button className="icon-button danger" onClick={() => onDelete(recording)} title="Delete recording"><Trash2 size={14}/></button></div>
-    </article>
-  })}</div>
-}
-
-function StreamEditor({ stream, onClose, onSaved, toast }: { stream: Stream | null; onClose: () => void; onSaved: () => void; toast: (message: string) => void }) {
-  const [form, setForm] = useState<any>(stream ? { name: stream.name, url: stream.url, group_name: stream.group_name, quality: stream.quality, container: stream.container, auto_record: stream.auto_record, monitor: stream.monitor } : initialStream)
-  const [checking, setChecking] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [compat, setCompat] = useState<{ qualities: string[]; error?: string } | null>(null)
-  function update(key: string, value: any) { setForm((current: any) => ({ ...current, [key]: value })) }
-  async function check() {
-    setChecking(true); setCompat(null)
-    try { const result = await request<{ qualities: string[] }>('/api/probe', { method: 'POST', body: JSON.stringify({ url: form.url }) }); setCompat(result); if (result.qualities.includes('best')) update('quality', 'best') }
-    catch (error) { setCompat({ qualities: [], error: (error as Error).message }) }
-    finally { setChecking(false) }
-  }
-  async function save(event: FormEvent) {
-    event.preventDefault(); setSaving(true)
-    try { await request(stream ? `/api/streams/${stream.id}` : '/api/streams', { method: stream ? 'PUT' : 'POST', body: JSON.stringify(form) }); onSaved() }
-    catch (error) { toast((error as Error).message) }
-    finally { setSaving(false) }
-  }
-  return <div className="modal-scrim" onMouseDown={event => event.target === event.currentTarget && onClose()}><form className="source-modal" onSubmit={save}>
-    <div className="modal-heading"><div><div className="kicker">SOURCE CONFIGURATION</div><h2>{stream ? 'Configure source' : 'Add a source'}</h2><p>Choose the Streamlink URL and recording behavior.</p></div><button type="button" className="icon-button" onClick={onClose}><X size={17}/></button></div>
-    <label className="form-label">Stream name<input required maxLength={120} value={form.name} onChange={event => update('name', event.target.value)} placeholder="e.g. Studio A · Main feed"/></label>
-    <label className="form-label">Website or direct stream URL<input required type="url" value={form.url} onChange={event => { update('url', event.target.value); setCompat(null) }} placeholder="https://…"/></label>
-    <div className="compat-row"><button type="button" className="button secondary" onClick={check} disabled={!form.url || checking}>{checking ? <LoaderCircle className="spin" size={14}/> : <ZapIcon/>}Check compatibility</button><span>Uses actual Streamlink availability</span></div>
-    {compat && <div className={`compat-message ${compat.error ? 'error' : 'success'}`}>{compat.error ? <AlertTriangle size={14}/> : <Check size={14}/>}<span>{compat.error || `Available qualities: ${compat.qualities.join(', ')}`}</span></div>}
-    <div className="form-grid"><label className="form-label">Group<input value={form.group_name} onChange={event => update('group_name', event.target.value)} placeholder="General"/></label><label className="form-label">Quality<select value={form.quality} onChange={event => update('quality', event.target.value)}>{['best', '1080p', '720p', '480p', 'worst', ...(compat?.qualities || [])].filter((quality, index, all) => all.indexOf(quality) === index).map(quality => <option key={quality} value={quality}>{quality === 'best' ? 'Best available' : quality}</option>)}</select></label><label className="form-label">Recording container<select value={form.container} onChange={event => update('container', event.target.value)}>{['mkv', 'mp4', 'ts'].map(container => <option key={container} value={container}>{container.toUpperCase()}</option>)}</select></label></div>
-    <label className="check-row"><span><strong>Monitor availability</strong><small>Check this source on the configured interval</small></span><input type="checkbox" checked={form.monitor} onChange={event => update('monitor', event.target.checked)}/></label>
-    <label className="check-row"><span><strong>Record when live</strong><small>Start a capture automatically when available</small></span><input type="checkbox" checked={form.auto_record} onChange={event => update('auto_record', event.target.checked)}/></label>
-    <div className="modal-footer"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary" disabled={saving}>{saving && <LoaderCircle className="spin" size={14}/>}Save source</button></div>
-  </form></div>
-}
-function ZapIcon() { return <Activity size={14}/> }
-
-function SettingsPage({ settings, backendHealth, onSaved, toast, onOpenFolder }: any) {
-  const [form, setForm] = useState<any>(settings || {})
-  const [saving, setSaving] = useState(false)
-  useEffect(() => { if (settings) setForm(settings) }, [settings])
-  function update(name: string, value: any) { setForm((current: any) => ({ ...current, [name]: value })) }
-  async function save(event: FormEvent) {
-    event.preventDefault(); setSaving(true)
-    const payload = { ...form, preview_transcode: String(form.preview_transcode).toLowerCase() === 'true' }
-    try { const next = await request<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }); setForm(next); onSaved(); toast('Studio settings saved.') }
-    catch (error) { toast((error as Error).message) }
-    finally { setSaving(false) }
-  }
-  return <>
-    <SectionHeading kicker="STUDIO PREFERENCES" title="Settings" subtitle="Configure recording, time-shift storage, preview quality, and system thresholds."/>
-    <form className="settings-layout" onSubmit={save}><section className="panel settings-panel">
-      <SettingsGroup title="Recording" icon={<Video size={16}/>}><label className="form-label">Recording folder<div className="input-button"><input value={form.recording_dir || ''} onChange={event => update('recording_dir', event.target.value)}/><button className="button secondary compact" type="button" onClick={() => onOpenFolder(form.recording_dir)}><FolderOpen size={13}/>Open</button></div></label><div className="form-grid"><NumberSetting label="Maximum concurrent recordings" value={form.max_recordings || 4} min={1} max={64} onChange={(value: string) => update('max_recordings', value)}/><NumberSetting label="Reconnect interval (seconds)" value={form.retry_seconds || 10} min={2} max={3600} onChange={(value: string) => update('retry_seconds', value)}/></div><label className="form-label">Recording segment length<select value={form.segment_minutes || 0} onChange={event => update('segment_minutes', event.target.value)}><option value="0">Single file until stopped</option>{[30, 60, 120, 240, 480].map(value => <option key={value} value={value}>{value < 60 ? `${value} minutes` : `${value / 60} hours`}</option>)}</select></label></SettingsGroup>
-      <SettingsGroup title="Time-shift buffer" icon={<Clock3 size={16}/>}><p className="settings-copy">Each playback session opens its own Streamlink and FFmpeg pipeline. Pause and seek affect only the player. Temporary HLS segments are deleted when the playback session closes.</p><div className="form-grid"><NumberSetting label="Maximum buffer window (minutes)" value={form.timeshift_buffer_minutes || 60} min={5} max={1440} onChange={(value: string) => update('timeshift_buffer_minutes', value)}/><NumberSetting label="Maximum temporary storage (GB)" value={form.timeshift_max_storage_gb || 4} min={1} max={512} onChange={(value: string) => update('timeshift_max_storage_gb', value)}/><NumberSetting label="Minimum free space (GB)" value={form.timeshift_min_free_gb || 5} min={0} max={1000} onChange={(value: string) => update('timeshift_min_free_gb', value)}/></div></SettingsGroup>
-      <SettingsGroup title="Preview and monitoring" icon={<Activity size={16}/>}><label className="form-label">Source check interval<select value={form.monitor_seconds || 30} onChange={event => update('monitor_seconds', event.target.value)}>{[15, 30, 60, 120, 300].map(value => <option key={value} value={value}>{value} seconds</option>)}</select></label><label className="check-row"><span><strong>Transcode live preview to H.264/AAC</strong><small>Uses additional CPU for browser-compatible preview; recording remains stream-copy.</small></span><input type="checkbox" checked={String(form.preview_transcode).toLowerCase() !== 'false'} onChange={event => update('preview_transcode', event.target.checked)}/></label><label className="form-label">Low disk warning<select value={form.low_disk_gb || 5} onChange={event => update('low_disk_gb', event.target.value)}>{[1, 2, 5, 10, 20, 50].map(value => <option key={value} value={value}>{value} GB available</option>)}</select></label></SettingsGroup>
-      <div className="settings-save"><button className="button primary" disabled={saving}>{saving && <LoaderCircle className="spin" size={14}/>}Save preferences</button></div>
-    </section><aside className="panel diagnostics-panel"><div className="panel-title"><span className="kicker">SYSTEM DIAGNOSTICS</span><Activity size={16}/></div><Diagnostic label="Streamlink" value={backendHealth?.streamlink?.installed ? `Ready · ${backendHealth.streamlink.version}` : 'Not detected'}/><Diagnostic label="FFmpeg" value={backendHealth?.ffmpeg ? 'Available' : 'Not detected'}/><Diagnostic label="FFprobe" value={backendHealth?.ffprobe ? 'Available' : 'Not detected'}/><Diagnostic label="Media previews" value="Independent HLS pipeline"/><Diagnostic label="Time-shift" value="Bounded temporary HLS buffer"/><Diagnostic label="Database" value="Local SQLite"/><div className="diagnostic-callout"><CircleHelp size={15}/><span>The time-shift pipeline uses an additional source connection and temporary storage. Closing playback removes its buffer only; recording files are never part of that cleanup.</span></div></aside></form>
-  </>
-}
-function SettingsGroup({ title, icon, children }: { title: string; icon: ReactNode; children: ReactNode }) { return <section className="settings-group"><h2>{icon}{title}</h2>{children}</section> }
-function NumberSetting({ label, value, min, max, onChange }: any) { return <label className="form-label">{label}<input type="number" min={min} max={max} value={value} onChange={event => onChange(event.target.value)}/></label> }
-function Diagnostic({ label, value }: { label: string; value: string }) { return <div className="diagnostic-row"><span>{label}</span><strong>{value}</strong></div> }
-
-function BrowserPage({ toast }: { toast: (message: string) => void }) {
-  const [url, setUrl] = useState('https://')
-  return <>
-    <SectionHeading kicker="MANUAL SOURCE INSPECTION" title="Site browser" subtitle="Open a normal browser window to inspect a source manually."/>
-    <section className="panel browser-panel"><div className="browser-symbol"><Globe size={24}/></div><h2>Open a source website</h2><p>Browsing is separate from Streamlink capture. Browser session credentials are not passed into recording or playback sessions.</p><form onSubmit={event => { event.preventDefault(); void window.streamx?.openBrowser(url).catch(error => toast(error.message)) }}><input type="url" value={url} onChange={event => setUrl(event.target.value)} required/><button className="button primary"><ExternalLink size={14}/>Open browser</button></form></section>
-  </>
-}
-function LogsPage({ logs, onRefresh }: { logs: Log[]; onRefresh: () => void }) {
-  return <><SectionHeading kicker="ENGINE EVENTS" title="Activity log" subtitle="Stream checks, reconnects, preview status, playback storage, and recording events." actions={<button className="button secondary" onClick={onRefresh}><RefreshCw size={14}/>Refresh</button>}/><div className="panel logs-panel">{logs.map(log => <div className="log-entry" key={log.id}><time>{new Date(`${log.at}Z`).toLocaleString()}</time><State value={log.level} kind={log.level === 'error' ? 'bad' : log.level === 'warning' ? 'warm' : 'neutral'}/><span>{log.message}</span></div>)}{!logs.length && <div className="empty-table">No engine activity recorded yet.</div>}</div></>
-}
-
-function RecordingPlayer({ recording, startAt, onPosition, onClose }: { recording: Recording; startAt: number; onPosition: (position: number) => void; onClose: () => void }) {
-  const [source, setSource] = useState('')
-  useEffect(() => { let alive = true; window.streamx?.getApiToken().then(token => { if (alive) setSource(`http://127.0.0.1:8765/api/recordings/${recording.id}/file?token=${encodeURIComponent(token)}`) }); return () => { alive = false } }, [recording.id])
-  return <div className="modal-scrim player-scrim" onMouseDown={event => event.target === event.currentTarget && onClose()}><section className="recording-player-modal"><header><div><div className="kicker">PLAYBACK LIBRARY</div><strong>{recording.stream_name}</strong><small>{dateText(recording.started_at)} · {recording.format.toUpperCase()}</small></div><button className="icon-button" onClick={onClose}><X size={17}/></button></header><video src={source || undefined} controls autoPlay onLoadedMetadata={event => { const media = event.currentTarget; if (startAt > 0 && startAt < media.duration - 2) media.currentTime = startAt }} onTimeUpdate={event => onPosition(event.currentTarget.currentTime)} onEnded={() => onPosition(0)}/></section></div>
+  )
 }

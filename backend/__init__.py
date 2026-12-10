@@ -1,1 +1,0 @@
-"""StreamX recording backend."""

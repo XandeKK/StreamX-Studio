@@ -1,0 +1,5 @@
+{
+  "name": "StreamX Studio",
+  "description": "Multi-stream monitoring, recording, and time-shift playback studio.",
+  "requestFramePermissions": []
+}

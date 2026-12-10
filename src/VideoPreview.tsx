@@ -1,119 +1,219 @@
 import { useEffect, useRef, useState } from 'react'
-import { Maximize, Pause, Play, Volume2, VolumeX } from 'lucide-react'
+import Hls from 'hls.js'
+import { Maximize2, RefreshCw, Volume2, VolumeX, WifiOff } from 'lucide-react'
 import { mediaUrl } from './api'
 
-type Props = { src: string; className?: string; mutedByDefault?: boolean; showControls?: boolean }
+type Props = {
+  src: string
+  active: boolean
+  muted?: boolean
+  statusText?: string
+  errorText?: string | null
+  compact?: boolean
+  onRetry?: () => void
+}
 
-export default function VideoPreview({ src, className = '', mutedByDefault = true, showControls = true }: Props) {
-  const video = useRef<HTMLVideoElement>(null)
-  const hlsRef = useRef<any>(null)
-  const [muted, setMuted] = useState(mutedByDefault)
-  const [playing, setPlaying] = useState(false)
-  const [volume, setVolume] = useState(0.8)
-  const [state, setState] = useState<'loading' | 'playing' | 'error'>('loading')
-  const [message, setMessage] = useState('Connecting to live source…')
+export function VideoPreview({
+  src,
+  active,
+  muted: defaultMuted = true,
+  statusText,
+  errorText,
+  compact = false,
+  onRetry,
+}: Props) {
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [muted, setMuted] = useState(defaultMuted)
+  const [volume, setVolume] = useState(0.85)
+  const [loading, setLoading] = useState(false)
+  const [playerError, setPlayerError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  const resolvedSrc = mediaUrl(src)
 
   useEffect(() => {
-    const element = video.current
-    if (!element || !src) return
+    const video = videoRef.current
+    if (!video) return
+    video.muted = muted
+    video.volume = muted ? 0 : volume
+  }, [muted, volume])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || !active || !resolvedSrc) {
+      setLoading(false)
+      return
+    }
+
+    setLoading(true)
+    setPlayerError(null)
+
+    let hls: Hls | null = null
     let disposed = false
-    let hls: any
-    let networkRetries = 0
-    let mediaRetries = 0
-    const url = mediaUrl(src)
-    setState('loading')
-    setMessage('Waiting for the first playable segment…')
-    setPlaying(false)
-    const onPlaying = () => { if (!disposed) { setState('playing'); setPlaying(true); setMessage('Live preview') } }
-    const onWaiting = () => { if (!disposed) { setState('loading'); setPlaying(false); setMessage('Buffering live segments…') } }
-    const onVideoError = () => {
-      if (!disposed && element.error) {
-        setState('error')
-        setMessage(element.error.message || `Browser media error ${element.error.code}`)
+
+    const handlePlaying = () => {
+      if (!disposed) {
+        setLoading(false)
+        setPlayerError(null)
       }
     }
-    element.addEventListener('playing', onPlaying)
-    element.addEventListener('waiting', onWaiting)
-    element.addEventListener('error', onVideoError)
 
-    void import('hls.js').then(({ default: Hls }) => {
-      if (disposed) return
-      if (Hls.isSupported()) {
-        hls = new Hls({ enableWorker: true, lowLatencyMode: false, liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 8, maxLiveSyncPlaybackRate: 1.4, backBufferLength: 30,
-          maxBufferLength: 30, manifestLoadingMaxRetry: 12, manifestLoadingRetryDelay: 700,
-          levelLoadingMaxRetry: 12, levelLoadingRetryDelay: 700 })
-        hlsRef.current = hls
-        hls.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
-          if (disposed || !data.fatal) return
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries++ < 6) {
-            setMessage('Preview feed is starting; retrying playlist…')
-            window.setTimeout(() => !disposed && hls.startLoad(), 700)
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries++ < 2) {
-            setMessage('Recovering the media decoder…')
-            hls.recoverMediaError()
-          } else {
-            setState('error')
-            setMessage(data.details || data.reason || 'The live preview could not be decoded.')
-          }
-        })
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          void element.play().catch(() => {
-            if (!disposed) setMessage('Press Play to begin the live preview.')
-          })
-        })
-        hls.on(Hls.Events.FRAG_LOADED, () => { networkRetries = 0 })
-        hls.loadSource(url)
-        hls.attachMedia(element)
-      } else if (element.canPlayType('application/vnd.apple.mpegurl')) {
-        element.src = url
-        void element.play().catch(() => undefined)
-      } else {
-        setState('error')
-        setMessage('This browser does not support HLS playback.')
-      }
-    }).catch((error: unknown) => {
-      if (!disposed) { setState('error'); setMessage(error instanceof Error ? error.message : 'HLS player could not start.') }
-    })
+    video.addEventListener('playing', handlePlaying)
+    video.addEventListener('loadeddata', handlePlaying)
+
+    if (Hls.isSupported()) {
+      hls = new Hls({
+        lowLatencyMode: true,
+        liveSyncDurationCount: 3,
+        maxBufferLength: 16,
+        enableWorker: true,
+      })
+      hls.loadSource(resolvedSrc)
+      hls.attachMedia(video)
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!disposed) {
+          video.play().catch(() => undefined)
+        }
+      })
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (!data.fatal || disposed) return
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls?.startLoad()
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls?.recoverMediaError()
+        } else {
+          setLoading(false)
+          setPlayerError('Live preview stream interrupted.')
+        }
+      })
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = resolvedSrc
+      video.play().catch(() => undefined)
+    } else {
+      setLoading(false)
+      setPlayerError('HLS playback is not supported in this WebView.')
+    }
 
     return () => {
       disposed = true
-      element.removeEventListener('playing', onPlaying)
-      element.removeEventListener('waiting', onWaiting)
-      element.removeEventListener('error', onVideoError)
-      hls?.destroy()
-      if (hlsRef.current === hls) hlsRef.current = null
-      element.pause()
-      element.removeAttribute('src')
-      element.load()
+      video.removeEventListener('playing', handlePlaying)
+      video.removeEventListener('loadeddata', handlePlaying)
+      if (hls) {
+        hls.destroy()
+      }
+      video.removeAttribute('src')
+      video.load()
     }
-  }, [src])
+  }, [active, resolvedSrc, reloadNonce])
 
-  useEffect(() => { if (video.current) video.current.muted = muted }, [muted])
-  useEffect(() => { if (video.current) video.current.volume = volume }, [volume])
-
-  function togglePlay() {
-    const element = video.current
-    if (!element) return
-    if (element.paused) void element.play().catch(error => { setState('error'); setMessage(error.message) })
-    else element.pause()
-    setPlaying(!element.paused)
+  const toggleFullscreen = () => {
+    const el = containerRef.current
+    if (!el) return
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => undefined)
+    } else {
+      el.requestFullscreen().catch(() => undefined)
+    }
   }
 
-  return <div className={`video-preview ${className} ${state === 'error' ? 'preview-error' : ''}`}>
-    <video ref={video} autoPlay muted={muted} playsInline controls={false} />
-    {state !== 'playing' && <div className={`preview-state ${state}`}>
-      {state === 'loading' ? <span className="spinner"/> : <span className="state-mark">!</span>}
-      <span>{message}</span>
-    </div>}
-    {showControls && <div className="video-controls" onClick={event => event.stopPropagation()}>
-      <button title={playing ? 'Pause' : 'Play'} onClick={togglePlay}>{playing ? <Pause size={14}/> : <Play size={14}/>}</button>
-      <button title={muted ? 'Enable audio' : 'Mute'} onClick={() => { const next = !muted; setMuted(next); if (video.current) video.current.muted = next }}>{muted ? <VolumeX size={14}/> : <Volume2 size={14}/>}</button>
-      <input aria-label="Preview volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={event => {
-        const next = Number(event.target.value); setVolume(next)
-        if (video.current) video.current.volume = next
-      }}/>
-      <button title="Full screen" onClick={() => void video.current?.requestFullscreen()}><Maximize size={14}/></button>
-    </div>}
-  </div>
+  const displayError = errorText || playerError
+
+  return (
+    <div
+      ref={containerRef}
+      className="group relative aspect-video w-full overflow-hidden rounded-md border border-[#222c3a] bg-[#06080c]"
+    >
+      <video
+        ref={videoRef}
+        playsInline
+        autoPlay
+        muted={muted}
+        className="h-full w-full object-contain bg-black"
+      />
+
+      {active && loading && !displayError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080c]/75">
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#222c3a] border-t-[#00d4b8]" />
+          <span className="text-xs text-[#9aa8bc]">{statusText || 'Connecting live feed…'}</span>
+        </div>
+      )}
+
+      {displayError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-[#06080c]/90 px-4 text-center">
+          <WifiOff className="h-5 w-5 text-[#f43f5e]" />
+          <p className="max-w-xs text-xs text-[#cbd5e1] leading-relaxed">{displayError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setPlayerError(null)
+              setReloadNonce((n) => n + 1)
+              onRetry?.()
+            }}
+            className="inline-flex items-center gap-1.5 rounded border border-[#2d3a4d] bg-[#161d27] px-2.5 py-1 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8] hover:text-[#00d4b8] transition-colors"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Reconnect
+          </button>
+        </div>
+      )}
+
+      {!active && !displayError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-[#070a0f] text-[#64748b]">
+          <span className="text-xs font-medium text-[#8b9bb0]">Monitor Standby</span>
+          <span className="text-[11px] text-[#5c6c82]">Start preview to monitor feed</span>
+        </div>
+      )}
+
+      {active && !displayError && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3 pb-2.5 pt-8 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+          <div className="pointer-events-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMuted((m) => !m)}
+              title={muted ? 'Unmute' : 'Mute'}
+              className="flex h-7 w-7 items-center justify-center rounded bg-black/55 text-[#e6edf5] hover:bg-black/80 hover:text-[#00d4b8]"
+            >
+              {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+            </button>
+            {!compact && (
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  setVolume(v)
+                  if (v > 0 && muted) setMuted(false)
+                }}
+                className="studio-slider w-20"
+                aria-label="Volume"
+              />
+            )}
+          </div>
+
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              title="Reload feed"
+              className="flex h-7 w-7 items-center justify-center rounded bg-black/55 text-[#e6edf5] hover:bg-black/80 hover:text-[#00d4b8]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              title="Fullscreen"
+              className="flex h-7 w-7 items-center justify-center rounded bg-black/55 text-[#e6edf5] hover:bg-black/80 hover:text-[#00d4b8]"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }

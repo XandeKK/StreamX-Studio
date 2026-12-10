@@ -1,172 +1,387 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Maximize, Pause, Play, Radio, Rewind, Volume2, VolumeX } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import Hls from 'hls.js'
+import {
+  Maximize2,
+  Pause,
+  Play,
+  Radio,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react'
 import { mediaUrl } from './api'
+import type { PlaybackSession } from './types'
 
-type Props = { src: string; state?: string; error?: string | null; bufferMinutes?: number; onClose: () => void }
-
-function clock(seconds: number) {
-  const value = Math.max(0, Math.floor(seconds))
-  const hours = Math.floor(value / 3600)
-  const minutes = Math.floor(value % 3600 / 60)
-  const secs = value % 60
-  return `${hours ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+type Props = {
+  session: PlaybackSession
+  onRestart?: () => void
 }
 
-export default function TimeShiftPlayer({ src, state = 'starting', error, bufferMinutes = 60, onClose }: Props) {
-  const video = useRef<HTMLVideoElement>(null)
-  const frame = useRef<HTMLDivElement>(null)
-  const hlsRef = useRef<any>(null)
-  const [playing, setPlaying] = useState(false)
+function formatOffset(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const r = s % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB'
+  const mb = bytes / (1024 * 1024)
+  if (mb < 1024) return `${mb.toFixed(1)} MB`
+  return `${(mb / 1024).toFixed(2)} GB`
+}
+
+const RATES = [0.5, 1, 1.5, 2]
+const BACK_JUMPS = [
+  { label: '-10m', delta: -600 },
+  { label: '-5m', delta: -300 },
+  { label: '-1m', delta: -60 },
+  { label: '-30s', delta: -30 },
+  { label: '-10s', delta: -10 },
+]
+const FWD_JUMPS = [
+  { label: '+10s', delta: 10 },
+  { label: '+30s', delta: 30 },
+  { label: '+1m', delta: 60 },
+]
+
+export function TimeShiftPlayer({ session, onRestart }: Props) {
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [playing, setPlaying] = useState(true)
   const [muted, setMuted] = useState(false)
-  const [volume, setVolume] = useState(0.82)
-  const [speed, setSpeed] = useState(1)
+  const [volume, setVolume] = useState(0.9)
+  const [rate, setRate] = useState(1)
+  const [seekStart, setSeekStart] = useState(0)
+  const [seekEnd, setSeekEnd] = useState(0)
+  const [currentTime, setCurrentTime] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [playerError, setPlayerError] = useState('')
-  const [clockState, setClockState] = useState({ start: 0, end: 0, current: 0 })
-  const delay = Math.max(0, clockState.end - clockState.current)
-  const isLive = clockState.end > 0 && delay < 4
-  const range = Math.max(0, clockState.end - clockState.start)
-  const progress = range ? Math.max(0, Math.min(100, (clockState.current - clockState.start) / range * 100)) : 0
-  const sourceStatus = useMemo(() => error || playerError || state, [error, playerError, state])
+  const [playerError, setPlayerError] = useState<string | null>(null)
+
+  const resolvedSrc = mediaUrl(session.url)
+  const isReady = session.state === 'playing' && Boolean(resolvedSrc)
 
   useEffect(() => {
-    const element = video.current
-    if (!element) return
-    let disposed = false
-    let hls: any
-    let retries = 0
+    const video = videoRef.current
+    if (!video) return
+    video.muted = muted
+    video.volume = muted ? 0 : volume
+  }, [muted, volume])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    video.playbackRate = rate
+  }, [rate])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || !isReady) {
+      setLoading(session.state === 'starting')
+      return
+    }
+
     setLoading(true)
-    setPlayerError('')
-    void import('hls.js').then(({ default: Hls }) => {
-      if (disposed) return
-      if (!Hls.isSupported()) {
-        setPlayerError('This desktop runtime does not support HLS playback.')
-        setLoading(false)
-        return
+    setPlayerError(null)
+
+    let hls: Hls | null = null
+    let disposed = false
+
+    const syncRange = () => {
+      if (disposed || !video) return
+      if (video.seekable && video.seekable.length > 0) {
+        const start = video.seekable.start(0)
+        const end = video.seekable.end(video.seekable.length - 1)
+        setSeekStart(start)
+        setSeekEnd(end)
       }
-      hls = new Hls({ enableWorker: true, lowLatencyMode: false, liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 1000, maxLiveSyncPlaybackRate: 1, backBufferLength: 60,
-        maxBufferLength: 45, maxMaxBufferLength: 120, manifestLoadingMaxRetry: 30,
-        manifestLoadingRetryDelay: 700, levelLoadingMaxRetry: 30, levelLoadingRetryDelay: 700 })
-      hlsRef.current = hls
-      hls.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
-        if (disposed || !data.fatal) return
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && retries++ < 20) {
-          setPlayerError('Waiting for the time-shift feed…')
-          window.setTimeout(() => !disposed && hls.startLoad(), 800)
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && retries++ < 24) {
-          setPlayerError('Recovering the playback decoder…')
-          hls.recoverMediaError()
-        } else {
-          setLoading(false)
-          setPlayerError(data.details || data.reason || 'Playback stopped because the media could not be decoded.')
-        }
-      })
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        setPlayerError('')
-        void element.play().then(() => setPlaying(true)).catch(() => {
-          setLoading(false)
-          setPlayerError('Press Play to begin playback.')
-        })
-      })
-      hls.on(Hls.Events.FRAG_LOADED, () => { retries = 0; setPlayerError('') })
-      hls.loadSource(mediaUrl(src))
-      hls.attachMedia(element)
-    }).catch((exception: unknown) => {
+      setCurrentTime(video.currentTime || 0)
+      setPlaying(!video.paused)
+    }
+
+    const handlePlaying = () => {
       if (!disposed) {
         setLoading(false)
-        setPlayerError(exception instanceof Error ? exception.message : 'The HLS player could not start.')
+        setPlayerError(null)
+        setPlaying(true)
       }
-    })
-    const onPlaying = () => { setPlaying(true); setLoading(false); setPlayerError('') }
-    const onWaiting = () => setLoading(true)
-    element.addEventListener('playing', onPlaying)
-    element.addEventListener('waiting', onWaiting)
+    }
+
+    const handlePause = () => {
+      if (!disposed) setPlaying(false)
+    }
+
+    video.addEventListener('playing', handlePlaying)
+    video.addEventListener('pause', handlePause)
+    video.addEventListener('timeupdate', syncRange)
+    video.addEventListener('progress', syncRange)
+
+    if (Hls.isSupported()) {
+      hls = new Hls({
+        lowLatencyMode: false,
+        maxBufferLength: 60,
+        backBufferLength: Math.max(300, session.buffer_minutes * 60),
+        enableWorker: true,
+      })
+      hls.loadSource(resolvedSrc)
+      hls.attachMedia(video)
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!disposed) video.play().catch(() => undefined)
+      })
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (!data.fatal || disposed) return
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls?.startLoad()
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls?.recoverMediaError()
+        } else {
+          setLoading(false)
+          setPlayerError('Time-shift buffer playback interrupted.')
+        }
+      })
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = resolvedSrc
+      video.play().catch(() => undefined)
+    } else {
+      setLoading(false)
+      setPlayerError('HLS playback is not supported in this browser.')
+    }
+
+    const timer = window.setInterval(syncRange, 1000)
+
     return () => {
       disposed = true
-      element.removeEventListener('playing', onPlaying)
-      element.removeEventListener('waiting', onWaiting)
+      window.clearInterval(timer)
+      video.removeEventListener('playing', handlePlaying)
+      video.removeEventListener('pause', handlePause)
+      video.removeEventListener('timeupdate', syncRange)
+      video.removeEventListener('progress', syncRange)
       hls?.destroy()
-      if (hlsRef.current === hls) hlsRef.current = null
-      element.pause()
-      element.removeAttribute('src')
-      element.load()
+      video.removeAttribute('src')
+      video.load()
     }
-  }, [src])
+  }, [isReady, resolvedSrc, session.buffer_minutes, session.state])
 
-  useEffect(() => { if (video.current) video.current.volume = volume }, [volume])
-  useEffect(() => { if (video.current) video.current.muted = muted }, [muted])
-  useEffect(() => { if (video.current) video.current.playbackRate = speed }, [speed])
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      const media = video.current
-      if (!media) return
-      let start = 0, end = 0
-      if (media.seekable.length) {
-        start = media.seekable.start(media.seekable.length - 1)
-        end = media.seekable.end(media.seekable.length - 1)
-      }
-      setClockState({ start, end, current: media.currentTime || start })
-    }, 400)
-    return () => window.clearInterval(id)
-  }, [])
-
-  function togglePlayback() {
-    const media = video.current
-    if (!media) return
-    if (media.paused) void media.play().then(() => { setPlaying(true); setPlayerError('') }).catch(exception => setPlayerError(exception.message))
-    else { media.pause(); setPlaying(false) }
-  }
-  function seekBy(offset: number) {
-    const media = video.current
-    if (!media || !media.seekable.length) return
-    const min = media.seekable.start(media.seekable.length - 1)
-    const max = media.seekable.end(media.seekable.length - 1)
-    media.currentTime = Math.max(min, Math.min(max - 0.2, media.currentTime + offset))
-  }
-  function jumpLive() {
-    const media = video.current
-    if (!media || !media.seekable.length) return
-    media.currentTime = Math.max(media.seekable.start(media.seekable.length - 1), media.seekable.end(media.seekable.length - 1) - 0.5)
-    void media.play().then(() => setPlaying(true)).catch(() => undefined)
-  }
-  function seekTo(value: number) {
-    const media = video.current
-    if (media?.seekable.length) {
-      const index = media.seekable.length - 1
-      media.currentTime = media.seekable.start(index) + value * (media.seekable.end(index) - media.seekable.start(index)) / 100
-    }
+  const seekBy = (delta: number) => {
+    const video = videoRef.current
+    if (!video) return
+    const target = Math.min(Math.max(video.currentTime + delta, seekStart), seekEnd)
+    video.currentTime = target
+    setCurrentTime(target)
   }
 
-  return <section className="timeshift-panel">
-    <div className="timeshift-heading">
-      <div><span className={`live-mark ${isLive ? 'on' : ''}`}><i/>{isLive ? 'LIVE' : 'TIME-SHIFT'}</span>
-        <strong>Independent playback</strong><small>Recorder runs in a separate process</small></div>
-      <button className="icon-button" title="Close player" onClick={onClose}>×</button>
-    </div>
-    <div ref={frame} className="timeshift-video-wrap">
-      <video ref={video} playsInline muted={muted} />
-      {loading && <div className="player-overlay"><span className="spinner"/><span>{sourceStatus === 'starting' ? 'Starting independent playback capture…' : 'Buffering recorded segments…'}</span></div>}
-      {!loading && playerError && <div className="player-overlay error"><strong>Playback issue</strong><span>{playerError}</span></div>}
-      <div className="player-live-badge"><i/>{isLive ? 'LIVE' : `${clock(delay)} BEHIND LIVE`}</div>
-    </div>
-    <div className="timeshift-controls">
-      <div className="control-row">
-        <button className="control-button main" title={playing ? 'Pause' : 'Play'} onClick={togglePlayback}>{playing ? <Pause size={17}/> : <Play size={17}/>}</button>
-        {[-600, -300, -60, -30, -10].map(seconds => <button className="control-button seek-control" key={seconds} title={`Rewind ${Math.abs(seconds)} seconds`} onClick={() => seekBy(seconds)}><Rewind size={13}/><span>{Math.abs(seconds) >= 60 ? `${Math.abs(seconds) / 60}m` : `${Math.abs(seconds)}s`}</span></button>)}
-        {[10, 30, 60].map(seconds => <button className="control-button seek-control forward" key={seconds} title={`Forward ${seconds} seconds`} onClick={() => seekBy(seconds)}><span>+{seconds >= 60 ? `${seconds / 60}m` : `${seconds}s`}</span></button>)}
-        <button className="button live-button" onClick={jumpLive}><Radio size={14}/>Jump to Live</button>
-        <select className="speed-select" aria-label="Playback speed" value={speed} onChange={event => setSpeed(Number(event.target.value))}>
-          {[0.5, 1, 1.5, 2].map(value => <option key={value} value={value}>{value}×</option>)}
-        </select>
-        <button className="control-button" title={muted ? 'Unmute' : 'Mute'} onClick={() => setMuted(!muted)}>{muted ? <VolumeX size={15}/> : <Volume2 size={15}/>}</button>
-        <input className="volume-slider" aria-label="Playback volume" type="range" min="0" max="1" step="0.02" value={volume} onChange={event => setVolume(Number(event.target.value))}/>
-        <button className="control-button" title="Full screen" onClick={() => void frame.current?.requestFullscreen()}><Maximize size={15}/></button>
+  const jumpToLive = () => {
+    const video = videoRef.current
+    if (!video) return
+    const target = Math.max(seekStart, seekEnd - 1.5)
+    video.currentTime = target
+    setCurrentTime(target)
+    if (video.paused) video.play().catch(() => undefined)
+  }
+
+  const togglePlay = () => {
+    const video = videoRef.current
+    if (!video) return
+    if (video.paused) video.play().catch(() => undefined)
+    else video.pause()
+  }
+
+  const toggleFullscreen = () => {
+    const el = containerRef.current
+    if (!el) return
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined)
+    else el.requestFullscreen().catch(() => undefined)
+  }
+
+  const behindLive = Math.max(0, seekEnd - currentTime)
+  const atLiveEdge = behindLive <= 6
+  const windowDuration = Math.max(0, seekEnd - seekStart)
+  const displayError = session.error || playerError
+
+  return (
+    <div ref={containerRef} className="overflow-hidden rounded-md border border-[#222c3a] bg-[#080b10]">
+      <div className="relative aspect-video w-full bg-black">
+        <video
+          ref={videoRef}
+          playsInline
+          autoPlay
+          muted={muted}
+          onClick={togglePlay}
+          className="h-full w-full cursor-pointer object-contain"
+        />
+
+        {loading && !displayError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06080c]/80">
+            <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#222c3a] border-t-[#00d4b8]" />
+            <span className="text-xs text-[#9aa8bc]">
+              {session.state === 'starting'
+                ? 'Initializing temporary time-shift ring buffer…'
+                : 'Loading time-shift window…'}
+            </span>
+          </div>
+        )}
+
+        {displayError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-[#06080c]/92 px-6 text-center">
+            <WifiOff className="h-5 w-5 text-[#f43f5e]" />
+            <p className="max-w-sm text-xs text-[#cbd5e1]">{displayError}</p>
+            {onRestart && (
+              <button
+                type="button"
+                onClick={onRestart}
+                className="inline-flex items-center gap-1.5 rounded border border-[#2d3a4d] bg-[#161d27] px-3 py-1.5 text-xs font-medium text-[#e6edf5] hover:border-[#00d4b8] hover:text-[#00d4b8]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restart Time-Shift
+              </button>
+            )}
+          </div>
+        )}
       </div>
-      <div className="timeline-labels"><span>BUFFER + {clock(clockState.current - clockState.start)}</span><span>{clock(range)} available · {bufferMinutes} min max</span><span>{isLive ? 'At live edge' : `${clock(delay)} behind live`}</span></div>
-      <input className="timeshift-range" aria-label="Time-shift timeline" type="range" min="0" max="100" step="0.05" value={progress} onChange={event => seekTo(Number(event.target.value))} disabled={!range}/>
-      <div className="timeline-meta"><span>BUFFER START</span><span>{clock(range)} WINDOW</span><span>RECORDING LIVE EDGE</span></div>
-      {error && <div className="player-inline-error">{error}</div>}
+
+      {/* Transport & Scrubber Deck */}
+      <div className="border-t border-[#222c3a] bg-[#0d1219] px-4 py-3 space-y-2.5">
+        <div className="flex items-center gap-3">
+          <span className="font-mono text-[11px] tabular-nums text-[#8b9bb0]">
+            {formatOffset(Math.max(0, currentTime - seekStart))}
+          </span>
+          <input
+            type="range"
+            min={seekStart}
+            max={Math.max(seekStart + 1, seekEnd)}
+            step={0.5}
+            value={Math.min(Math.max(currentTime, seekStart), Math.max(seekStart + 1, seekEnd))}
+            onChange={(e) => {
+              const video = videoRef.current
+              const val = Number(e.target.value)
+              if (video) video.currentTime = val
+              setCurrentTime(val)
+            }}
+            className="studio-slider flex-1"
+            aria-label="Time-shift timeline"
+          />
+          <span className="font-mono text-[11px] tabular-nums text-[#8b9bb0]">
+            {formatOffset(windowDuration)}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            {BACK_JUMPS.map((j) => (
+              <button
+                key={j.label}
+                type="button"
+                onClick={() => seekBy(j.delta)}
+                className="rounded border border-[#222c3a] bg-[#131a24] px-2 py-1 font-mono text-[11px] text-[#cbd5e1] hover:border-[#3b4c63] hover:text-white"
+              >
+                {j.label}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="mx-1 flex h-8 w-8 items-center justify-center rounded bg-[#00d4b8] text-[#051412] hover:bg-[#19e6cb]"
+              title={playing ? 'Pause' : 'Play'}
+            >
+              {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            </button>
+
+            {FWD_JUMPS.map((j) => (
+              <button
+                key={j.label}
+                type="button"
+                onClick={() => seekBy(j.delta)}
+                className="rounded border border-[#222c3a] bg-[#131a24] px-2 py-1 font-mono text-[11px] text-[#cbd5e1] hover:border-[#3b4c63] hover:text-white"
+              >
+                {j.label}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={jumpToLive}
+              className={`ml-1 inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium transition-colors ${
+                atLiveEdge
+                  ? 'border-[#f43f5e]/40 bg-[#f43f5e]/15 text-[#fb7185]'
+                  : 'border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fbbf24] hover:bg-[#f59e0b]/20'
+              }`}
+            >
+              <Radio className="h-3 w-3" />
+              {atLiveEdge ? 'Live Edge' : `-${formatOffset(behindLive)} · Jump to Live`}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="flex items-center rounded border border-[#222c3a] bg-[#131a24] p-0.5">
+              {RATES.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setRate(r)}
+                  className={`rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                    rate === r
+                      ? 'bg-[#222c3a] text-[#00d4b8] font-medium'
+                      : 'text-[#8b9bb0] hover:text-white'
+                  }`}
+                >
+                  {r}×
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMuted((m) => !m)}
+              className="flex h-7 w-7 items-center justify-center rounded border border-[#222c3a] bg-[#131a24] text-[#cbd5e1] hover:text-white"
+              title={muted ? 'Unmute' : 'Mute'}
+            >
+              {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                setVolume(v)
+                if (v > 0 && muted) setMuted(false)
+              }}
+              className="studio-slider w-16"
+              aria-label="Time-shift volume"
+            />
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="flex h-7 w-7 items-center justify-center rounded border border-[#222c3a] bg-[#131a24] text-[#cbd5e1] hover:text-white"
+              title="Fullscreen"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1b2330] pt-2 text-[11px] text-[#7c8da3]">
+          <span>
+            Temporary ring buffer · Window {session.buffer_minutes}m · Buffered{' '}
+            <span className="font-mono tabular-nums text-[#cbd5e1]">
+              {formatOffset(session.buffer_seconds)}
+            </span>{' '}
+            · Cache{' '}
+            <span className="font-mono tabular-nums text-[#cbd5e1]">
+              {formatBytes(session.storage_bytes)}
+            </span>
+          </span>
+          <span>Isolated from permanent recordings · Auto-cleared on close</span>
+        </div>
+      </div>
     </div>
-  </section>
+  )
 }
