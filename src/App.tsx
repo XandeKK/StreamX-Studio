@@ -710,9 +710,12 @@ export default function App() {
         {/* Brand Header */}
         <div className="flex h-14 items-center justify-between border-b border-[#222c3a] px-4">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded border border-[#00d4b8]/40 bg-[#00d4b8]/10 text-[#00d4b8]">
-              <Monitor className="h-4 w-4" />
-            </div>
+            <img
+              src="/icon.png"
+              alt="StreamX Studio"
+              referrerPolicy="no-referrer"
+              className="h-8 w-8 rounded-lg border border-[#222c3a] object-cover"
+            />
             <div>
               <div className="font-display text-sm font-bold tracking-tight text-white">
                 StreamX Studio
@@ -838,9 +841,12 @@ export default function App() {
         <header className="pt-safe shrink-0 border-b border-[#222c3a] bg-[#0c1017]/95 backdrop-blur-md">
           <div className="flex h-14 items-center justify-between gap-3 px-4 lg:px-5">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#00d4b8]/40 bg-[#00d4b8]/10 text-[#00d4b8] lg:hidden">
-                <Monitor className="h-4 w-4" />
-              </div>
+              <img
+                src="/icon.png"
+                alt="StreamX Studio"
+                referrerPolicy="no-referrer"
+                className="h-8 w-8 shrink-0 rounded-lg border border-[#222c3a] object-cover lg:hidden"
+              />
               <div className="min-w-0">
                 <h1 className="truncate font-display text-[15px] font-bold text-white lg:text-base">
                   {viewTitles[nav].title}
